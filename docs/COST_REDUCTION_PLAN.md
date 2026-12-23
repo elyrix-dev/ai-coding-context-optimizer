@@ -69,8 +69,10 @@ Compared with [the previous merge](https://github.com/elyrix-dev/ai-coding-conte
 
 | Limit per task | Tasks with every expected symbol in its file | Mean symbol recall in expected files | Mean file recall | Total estimated pack tokens |
 | --- | ---: | ---: | ---: | ---: |
-| 6,000 | 50 → 57 | 73.38% → 79.22% | 96.10% → 96.10% | 460,675 → 460,643 |
-| 3,000 | 49 → 56 | 71.43% → 78.57% | 94.81% → 94.81% | 230,384 → 230,444 |
+| 6,000 | 50 → 57 | 73.38% → 79.22% | 96.10% → 96.10% | 460,675 → 460,641 |
+| 3,000 | 49 → 56 | 71.43% → 78.57% | 94.81% → 94.81% | 230,384 → 230,419 |
+
+For a common callable name, a match on the full module name can identify the implementation when it adds independent evidence. A test double alone cannot trigger that rule.
 
 At 6,000 tokens both Zod misses were ranking issues within the right files. Short documentation comments and compound operation names help distinguish similar declarations. Including a thin wrapper's uniquely identified helper recovered two Lodash targets. Fitting compact declaration windows to the cost of the clipped result recovered targets in Flask, Tornado and Socket.IO. No task lost file or scoped symbol recall at either budget. A visible declaration alone cannot establish that the agent has enough evidence to solve the task.
 
