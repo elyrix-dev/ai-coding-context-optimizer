@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import re
 
@@ -54,6 +54,7 @@ class _SymbolScope:
     desired_parameter_count: int | None
     declaration_preference: str | None
     exact_mentions: frozenset = frozenset()
+    body_hits: dict[tuple[str, int], set[str]] = field(default_factory=dict)
 
     def key(self, symbol) -> tuple[str, int]:
         """Return key for symbol scope."""
@@ -137,10 +138,12 @@ def _corpus_term_weights(scope: _SymbolScope) -> dict[str, float]:
     doc_freq: Counter[str] = Counter()
     for symbol in scope.definitions:
         key = scope.key(symbol)
+        body = scope.body_terms(symbol)
+        scope.body_hits[key] = scope.positive_query_terms & body
         all_terms = (
             scope.identifier_terms_by_symbol[key]
             | scope.signature_terms_by_symbol[key]
-            | scope.body_terms(symbol)
+            | body
         )
         for term in all_terms:
             doc_freq[term] += 1
@@ -214,6 +217,44 @@ def _build_symbol_scope(
 # Common API verbs that are also ordinary natural-language imperatives
 # ("build a compact outline"), so they carry less identifier evidence.
 _ACTION_TERMS = frozenset({"add", "build", "create", "use"})
+
+
+def _attached_doc(lines: list[str], start: int) -> str:
+    """Read only a short documentation comment touching the declaration."""
+    if start < 2 or start > len(lines):
+        return ""
+    previous = lines[start - 2].strip()
+    if previous.startswith("///"):
+        return previous[:600]
+    if previous.endswith("*/"):
+        block = "\n".join(lines[max(0, start - 7):start - 1]).rstrip()[-600:]
+        opening = block.rfind("/**")
+        if opening >= 0 and "*/" not in block[opening:-2]:
+            if not block[block.rfind("\n", 0, opening) + 1:opening].strip():
+                return block[opening:]
+    return ""
+
+
+def _corroborating_bonus(scope: _SymbolScope, symbol) -> float:
+    """Break close matches when a second concept supports a leaf-name hit.
+
+    For example, "turn the title into a slug" supports slugifyTitle. Avoid
+    expanding every query or giving a common suffix independent rank credit.
+    """
+    leaf = scope.leaf_terms_by_symbol[scope.key(symbol)]
+    query = scope.positive_query_terms
+    if not (leaf & query) - _ACTION_TERMS:
+        return 0.0
+    extra = query - leaf - _ACTION_TERMS
+    if not extra:
+        return 0.0
+    if any(len(t) >= 7 and t.endswith(("ify", "ize", "ise")) and t[:-3] in extra
+           for t in leaf - query):
+        return 18.0
+    doc = _attached_doc(scope.source_lines, symbol.start_line)
+    if doc and extra.intersection(symbol_terms(doc)):
+        return 12.0
+    return 0.0
 
 
 def _lexical_symbol_score(
@@ -461,7 +502,7 @@ def _score_symbol(scope: _SymbolScope, symbol, wanted: str) -> float:
 
     identifier_hits = scope.positive_query_terms & identifier_name_terms
     signature_hits = scope.positive_query_terms & signature_name_terms
-    body_hits = scope.positive_query_terms & scope.body_terms(symbol)
+    body_hits = scope.body_hits.get(key, set())
 
     score = _lexical_symbol_score(
         scope, identifier_hits, signature_hits, body_hits,
@@ -470,6 +511,7 @@ def _score_symbol(scope: _SymbolScope, symbol, wanted: str) -> float:
 
     score += _explicit_member_bonus(scope, symbol)
     score += _exact_mention_bonus(scope, symbol)
+    score += _corroborating_bonus(scope, symbol)
     score += _family_signature_bonus(scope, symbol, signature_hits, family_size)
     score += _generic_arity_delta(scope, symbol, family_size)
     if family_size > 1:

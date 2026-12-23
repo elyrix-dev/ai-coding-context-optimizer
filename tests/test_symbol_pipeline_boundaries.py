@@ -201,3 +201,20 @@ def test_unclipped_section_is_returned_unchanged(tmp_path):
     )
 
     assert fitted == section
+
+
+def test_compact_heads_fit_actual_spend_even_with_different_line_lengths(tmp_path):
+    """The last line of a clipped body can leave part of the allocation unused."""
+    from acco.estimate import estimate_tokens
+
+    item, index = _long_body_fixture(tmp_path)
+    section, labels, identities, _ = symbol_windows._file_section(
+        item, set(), 2, index, symbol_query_text="how does subcommand build a subcommand tree",
+    )
+    for budget in range(160, 200):
+        clipped = symbol_windows._fit_section(section, budget)
+        fitted, visible, _ = symbol_windows._fit_file_section(
+            item, set(), 2, section, budget, labels, identities,
+        )
+        assert set(visible) == set(labels)
+        assert estimate_tokens(fitted) <= estimate_tokens(clipped) <= budget

@@ -160,3 +160,64 @@ def test_named_function_expression_exported_as_default_is_indexed():
     assert defs["httpAdapter"].kind == "function"
     # Named inner callbacks remain implementation detail.
     assert "dispatch" not in defs
+
+
+def test_two_concept_operation_beats_earlier_single_concept(tmp_path):
+    text = """
+def print_title(title):
+    return title
+
+def copy_title(title):
+    return title
+
+def slugify_title(title):
+    return title
+"""
+    item, index = _ranked(tmp_path, "labels.py", text)
+    assert _selected_names(item, index, "turn the title into a slug")[0] == "slugify_title"
+    assert _selected_names(item, index, "inspect print_title before making a slug")[0] == "print_title"
+
+
+def test_attached_doc_corroborates_a_name_without_promoting_detached_comments(tmp_path):
+    text = """
+/** Verify account ownership */
+
+export const archivedAccount = 0;
+/** Verify account ownership */
+export const currentAccount = 1;
+export const defaultAccount = 2;
+"""
+    item, index = _ranked(tmp_path, "account.ts", text)
+    assert _selected_names(item, index, "verify account ownership")[0] == "currentAccount"
+    assert _selected_names(item, index, "verify archivedAccount ownership")[0] == "archivedAccount"
+
+
+def test_thin_facade_includes_its_implementation_after_primary_matches(tmp_path):
+    text = """
+def parse_document(raw):
+    return parse_internal(raw)
+
+def parse_document_with_flags(raw, flags):
+    return flags(raw)
+
+def parse_internal(raw):
+    return raw.splitlines()
+"""
+    item, index = _ranked(tmp_path, "parser.py", text)
+    query = "how does parse_document handle a document"
+    names = _selected_names(item, index, query)
+    assert names == ["parse_document", "parse_document_with_flags", "parse_internal"]
+    section, _, _, _ = symbol_windows._file_section(
+        item, set(), 2, index, symbol_query_text=query,
+    )
+    assert "return raw.splitlines()" in section.split("### outline")[0]
+    # The same short name in two scopes cannot identify a unique call edge.
+    text += "\nclass Other:\n    def parse_internal(self): pass\n"
+    item, index = _ranked(tmp_path, "parser.py", text)
+    assert _selected_names(item, index, query) == names[:2]
+
+
+def test_navigation_does_not_push_an_earlier_match_in_front_of_a_later_target():
+    assert symbol_windows._prioritized_ranges(
+        [(30, 34), (60, 65)], [(10, 32), (33, 63)], 70,
+    ) == [(30, 34), (60, 65), (10, 29), (35, 59)]
