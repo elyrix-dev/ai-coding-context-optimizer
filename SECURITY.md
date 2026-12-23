@@ -175,6 +175,17 @@ The proxy:
 - optionally observes provider-reported token/model usage while forwarding and
   stores only content-free counters/labels in the local efficiency ledger.
 
+The proxy can join exact concurrent retries on `/v1/chat/completions`,
+`/v1/messages` and stateless `/v1/responses` with `store: false`. It requires
+an explicit `Idempotency-Key`, matching authorization or API key, the same
+destination and forwarded headers, and byte-identical input and output of the
+request transform. Streaming, tool-enabled, cookie-bearing and stateful
+requests bypass this path. Each listener tracks up to 32 active keys by
+digest. Only complete HTTP 200 JSON results with a fixed length of at most
+1 MiB and no cookies or compression can be shared. A waiter times out with
+504 if the original is still running. Completed responses never enter a
+persistent cache. Usage accounting runs once per upstream call.
+
 Prefix telemetry stores only canonical SHA-256 fingerprints, component labels,
 estimated sizes, and hit/miss counters. Provider usage telemetry stores provider,
 request shape, streaming flag, bounded model id, and token/cache counters. It
@@ -242,7 +253,8 @@ failed compression attempt.
 ## Smart Tool Proxy model boundary
 
 Smart Tool Proxy is disabled by default. When enabled with the default
-`provider = "ollama"`, ACCO sends a bounded task hint, structural
+`provider = "ollama"`, ACCO first tries to resolve a focused declaration locally
+or reuse validated coordinates. On a miss it sends a bounded task hint, structural
 outline, and bounded exact candidate source windows to the configured Ollama
 HTTP endpoint. The default endpoint is loopback
 `http://127.0.0.1:11434`.
@@ -260,8 +272,12 @@ used. Bounded Reads are never proxied.
 
 The latest user task may be read transiently from the local Claude transcript
 tail to orient selection. ACCO does not persist that prompt text in Smart
-Tool Proxy state. Operational savings telemetry stores only token counts and the
-selector label, not the source excerpts or task text.
+Tool Proxy state. The private `read-selections` directory holds a digest,
+timestamp and line numbers. Reuse expires after 15 minutes. Coordinates
+are revalidated against current source and keyed by file contents, path,
+bounded task, endpoint, model and limits. Missing or truncated task hints
+bypass reuse. Set `ACCO_RETRIEVAL_CACHE=0` to bypass these reads and writes.
+Savings events record counts, selector label, selection attempts and cache hits.
 
 ## Semantic vector state
 

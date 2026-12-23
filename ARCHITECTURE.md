@@ -82,6 +82,10 @@ loopback by default, forwards response bytes unchanged, and does not
 automatically follow upstream redirects. `provider_usage.py` passively observes
 JSON/SSE response bytes for provider-reported token/model counters and writes
 only content-free telemetry; it is not allowed to rewrite provider responses.
+For keyed text retries, `provider_retries.py` maintains a bounded table of
+active requests per listener. The original handler forwards the upstream
+response and observes usage once. Waiters receive only a complete successful
+JSON response. The registry drops entries on completion and exceptions.
 The TypeScript SDK's `interceptFetch` is another thin edge adapter over the same
 Python transform rather than a second optimization implementation.
 
@@ -355,6 +359,8 @@ The data path is evidence preserving:
 ```text
 verified Read result + latest bounded user-task hint
         ↓
+try complete parser span or matching cached coordinates
+        ↓ on miss
 structural outline + deterministic candidate windows
         ↓
 optional free/local selector (Ollama)
@@ -430,6 +436,13 @@ semantic ranking without loading the embedding model: file vectors and the query
 vector are both persistent. Semantic state identity includes both model name and
 the optional `ACCO_SEMANTIC_MODEL_REVISION`; the latter is also written
 to metadata and included in exact-query vector keys.
+
+A query resolves all cached views before encoding the remaining views
+together. Fusion consumes the original view order. For an edited file, the
+index reconstructs each prior chunk key using the old file digest and the
+current range and rendered input hash. A match permits vector reuse. All
+rows are republished under the new file digest in one transaction. Batch
+size and dimensions are checked before new vectors enter either table.
 
 Every file vector set is keyed by the content digest already present in
 `RepositoryIndex`. Before embedding a changed file, ACCO hashes the live

@@ -478,20 +478,24 @@ min_tokens = 2500
 target_tokens = 1800
 ```
 
-The free/local model is a **range selector, not a source of truth**. ACCO
-builds bounded structural/exact candidate evidence, asks the selector which
-ranges matter for the current task, validates those ranges, then rehydrates the
-delivered excerpts from the real file bytes. Selector prose is explicitly
-marked non-authoritative. If Ollama is unavailable, times out, or returns invalid
-JSON, ACCO falls back to deterministic structural/lexical range
-selection.
+ACCO leaves files that fit the target alone. With Ollama enabled, a focused
+request such as `inspect renew_token` can go straight to the local parser.
+That shortcut requires one unambiguous declaration and room for the complete
+body. Broader tasks can reuse validated line coordinates for 15 minutes when
+the source, task, path, selector and budgets match. Set
+`ACCO_RETRIEVAL_CACHE=0` to disable reuse.
+
+On a miss ACCO asks Ollama to select ranges, validates them and reads the
+excerpts from the current source. Only complete lines are labeled exact.
+A timeout or invalid selection triggers local fallback. When a packet cannot
+fit even one excerpt, ACCO leaves the Read unchanged.
 
 ```text
 Claude Read(large source)
         ↓
 PreToolUse delegates eligible read
         ↓
-local Ollama selector (optional)
+exact local lookup → recent coordinates → optional Ollama selector
         ↓
 validated line ranges
         ↓
@@ -530,6 +534,16 @@ token budget, and emits repository-prefixed provenance. See
 [Multi-repository workspaces](docs/commands/workspace.md).
 
 ## Hybrid semantic retrieval
+
+The ordinary packer uses a second matching concept from a compound operation
+name or adjacent documentation to distinguish similar declarations. For a
+short wrapper with one unambiguous local call, it can also show the helper's
+source after the two highest-ranked declarations. The file budget still applies.
+
+Semantic search batches uncached query views together. After a file edit it
+reuses vectors for unchanged spans with identical embedding inputs. Empty
+indexes and fully warm searches skip the encoder. See the [offline
+replay](docs/COST_REDUCTION_PLAN.md#retrieval-and-call-replay).
 
 ACCO 1.10 adds opt-in **chunk-level semantic discovery** without turning
 semantic summaries into edit context. Enable it with either spelling:
@@ -931,6 +945,13 @@ responses byte-for-byte, including streaming responses. It can observe
 provider-reported input/output/cache token counters as content-free local
 telemetry. Disable that with `--no-usage-telemetry`. Inspect stable-prefix
 reuse with `acco prefix-status .`.
+
+Clients can send the same `Idempotency-Key` for retries of one logical text
+request. The proxy can share one active upstream call when credentials, all
+forwarded headers, URL and the original and transformed bytes match. Use a
+fresh key for each independent generation. Calls without a key, streams,
+tool requests and completed generations are independent. See the
+[eligibility limits](SECURITY.md#provider-reverse-proxy-boundary).
 
 TypeScript applications can intercept provider `fetch` calls without changing
 the provider base URL:

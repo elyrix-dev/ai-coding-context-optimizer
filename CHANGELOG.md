@@ -1,5 +1,16 @@
 # Unreleased
 
+- Rank declarations using nearby documentation and compound operation names.
+  Include a thin wrapper's uniquely identified helper when space allows.
+  Protect exact declarations when context is clipped.
+- Batch missing semantic query vectors, reuse unchanged chunks after edits,
+  and reuse successful exact counts within each token counter.
+- Resolve focused Smart Reads locally and reuse validated line coordinates for
+  up to 15 minutes. Disable reuse with `ACCO_RETRIEVAL_CACHE=0`.
+- Share overlapping, identically keyed text retries in the opt-in provider
+  proxy. Streaming and tool requests keep independent upstream calls.
+  See the [retrieval and call replay](docs/COST_REDUCTION_PLAN.md#retrieval-and-call-replay).
+
 - Pack repeated keys in dense JSON while keeping every row. Set
   `ACCO_DENSE_JSON=0` to disable packing below the normal line threshold.
 - Keep duplicate tool results compact as histories grow. Protect explicit
