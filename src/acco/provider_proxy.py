@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
@@ -21,6 +22,7 @@ from .observability import (
     record_provider_request,
 )
 from .provider_boundary import SUPPORTED_PROVIDERS
+from .provider_retries import PendingRetries, retry_identity, shareable_size, successful_json
 from .provider_cost import PROVIDER_MODEL_ROUTING_MODES
 from .provider_transform import ProviderTransformResult, transform_provider_request
 from .provider_usage import ProviderUsageObserver
@@ -233,6 +235,8 @@ def _handler_factory(
 ):
     """Build a request handler bound to one immutable proxy configuration."""
 
+    retries = PendingRetries()
+
     class Handler(BaseHTTPRequestHandler):
         """Forward one client connection through the fixed proxy configuration."""
 
@@ -331,6 +335,30 @@ def _handler_factory(
                 headers=headers,
                 method=self.command,
             )
+            with retries.claim(retry_identity(request, raw)) as (pending, owner):
+                if pending is not None and not owner:
+                    try:
+                        shared = pending.result(timeout=config.timeout_seconds)
+                    except FutureTimeout:
+                        self.send_error(504, "original request is still in progress")
+                        return
+                    if shared is not None:
+                        response_headers, data = shared
+                        self._send_headers(200, response_headers)
+                        self.wfile.write(data)
+                        return
+                self._forward(request, transformed, pending if owner else None)
+
+        def _send_headers(self, status, headers) -> None:
+            """Forward end-to-end response headers on both original and joined reads."""
+            self.send_response(status)
+            for key, value in headers:
+                if key.lower() not in _HOP_BY_HOP and key.lower() != "content-length":
+                    self.send_header(key, value)
+            self.end_headers()
+
+        def _forward(self, request, transformed, pending) -> None:
+            """Forward and account for one actual provider dispatch."""
             started = time.perf_counter()
             try:
                 response = opener(request, timeout=config.timeout_seconds)
@@ -371,13 +399,9 @@ def _handler_factory(
                 self.send_error(502, f"upstream unavailable: {exc}")
                 return
 
-            self.send_response(response.status)
-            for key, value in response.headers.items():
-                lowered = key.lower()
-                if lowered in _HOP_BY_HOP or lowered == "content-length":
-                    continue
-                self.send_header(key, value)
-            self.end_headers()
+            response_headers = list(response.headers.items())
+            self._send_headers(response.status, response_headers)
+            capture_size = shareable_size(response) if pending is not None else 0
 
             request_meta = transformed.metadata.get("request", {})
             provider = (
@@ -421,14 +445,23 @@ def _handler_factory(
                 if config.usage_telemetry
                 else None
             )
-            while True:
-                chunk = response.read(64 * 1024)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                if observer is not None:
-                    observer.feed(chunk)
-            response.close()
+            captured = bytearray()
+            try:
+                while True:
+                    chunk = response.read(64 * 1024)
+                    if not chunk:
+                        break
+                    if capture_size and len(captured) + len(chunk) <= capture_size:
+                        captured.extend(chunk)
+                    else:
+                        capture_size = 0
+                    self.wfile.write(chunk)
+                    if observer is not None:
+                        observer.feed(chunk)
+            finally:
+                response.close()
+            if capture_size and len(captured) == capture_size and successful_json(captured):
+                pending.set_result((response_headers, bytes(captured)))
             if observer is not None:
                 try:
                     observer.finish()
