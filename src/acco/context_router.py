@@ -64,7 +64,10 @@ def detect_context_kind(text: str) -> str:
     if stripped.startswith(("[", "{")):
         try:
             value = json.loads(stripped)
-        except (ValueError, RecursionError):
+        except RecursionError:
+            # Keep parser overflows on the JSON path, which passes them through.
+            return "json"
+        except ValueError:
             pass
         else:
             return "browser-json" if looks_like_browser_json(value) else "json"

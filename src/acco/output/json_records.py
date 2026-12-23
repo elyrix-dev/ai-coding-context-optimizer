@@ -65,7 +65,7 @@ def has_diagnostic(value: Any) -> bool:
     """Look through nested records, including lists of validation results."""
     if isinstance(value, dict):
         return any(
-            diagnostic_field(key, item) or has_diagnostic(item)
+            diagnostic_field(str(key), item) or has_diagnostic(item)
             for key, item in value.items()
         )
     if isinstance(value, list):

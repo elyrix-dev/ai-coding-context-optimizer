@@ -61,6 +61,8 @@ def detect_content(text: str) -> ContentProfile:
         try:
             json.loads(stripped)
             return ContentProfile("json", 1.0, SafetyClass.S4_LOSSY_RECOVERABLE)
+        except RecursionError:
+            return ContentProfile("json", 0.0, SafetyClass.S0_EXACT)
         except (ValueError, TypeError):
             pass
 

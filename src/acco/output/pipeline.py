@@ -64,6 +64,11 @@ class OutputPipeline:
                 validation="json-all-rows" if changed else "unchanged",
             )
         profile = detect_content(text)
+        if profile.safety_class == SafetyClass.S0_EXACT:
+            return OutputResult(
+                text, "none", False, failed, content_kind=profile.kind,
+                safety_class=profile.safety_class, validation="unchanged",
+            )
         processor = self.registry.select(
             command,
             failed=failed,

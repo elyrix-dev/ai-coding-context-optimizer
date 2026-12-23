@@ -325,6 +325,8 @@ def detect_browser_payload_kind(text: str, *, format_hint: str = "auto") -> str:
     if stripped[:1] in "[{":
         try:
             value = json.loads(stripped)
+        except RecursionError:
+            return "json"
         except (TypeError, ValueError):
             value = None
         if looks_like_browser_json(value):
@@ -544,7 +546,9 @@ def compress_browser_payload(
         raise ValueError("browser min_tokens must be nonnegative")
     original_tokens = estimate_tokens(text)
     kind = detect_browser_payload_kind(text, format_hint=format_hint)
-    if original_tokens < min_tokens:
+
+    def unchanged() -> BrowserContextResult:
+        """Return the input verbatim when focusing would be unsafe or unnecessary."""
         return BrowserContextResult(
             text=text,
             changed=False,
@@ -554,6 +558,9 @@ def compress_browser_payload(
             matched_terms=(),
             kind=kind,
         )
+
+    if original_tokens < min_tokens:
+        return unchanged()
 
     if kind == "html":
         parser = _FocusedHTML()
@@ -567,6 +574,8 @@ def compress_browser_payload(
     elif kind == "json":
         try:
             parsed = json.loads(text)
+        except RecursionError:
+            return unchanged()
         except (TypeError, ValueError):
             lines, interactive, structural = _text_lines(text, "text")
             kind = "text"

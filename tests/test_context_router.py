@@ -171,3 +171,39 @@ def test_browser_router_honors_net_floor(tmp_path):
     result = route_context(text, recovery=store, max_lines=25, min_reduction=0.999)
     assert not result.changed and not store.path.exists()
     assert result.text == text
+
+
+def test_parser_recursion_limit_keeps_the_complete_input(tmp_path, monkeypatch):
+    """Simulate a parser depth limit consistently across Python versions and OS stacks."""
+    from acco.browser_context import compress_browser_payload
+    from acco.output import OutputPipeline, SafetyClass
+
+    text = json.dumps([{"details": list(range(1500))}], indent=2)
+    store = _store(tmp_path, monkeypatch)
+    loads = json.loads
+
+    def depth_limited_loads(value, *args, **kwargs):
+        """Refuse the tool result without touching unrelated JSON reads."""
+        if value == text:
+            raise RecursionError("maximum JSON nesting depth exceeded")
+        return loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", depth_limited_loads)
+    routed = route_context(text, recovery=store)
+    assert not routed.changed and routed.text == text
+    output = OutputPipeline().process(text, "list-records")
+    assert not output.compressed and output.text == text
+    assert output.safety_class == SafetyClass.S0_EXACT
+    for hint in ("auto", "json"):
+        browser = compress_browser_payload(text, recovery=store, format_hint=hint)
+        assert not browser.changed and browser.text == text
+    assert not store.path.exists()
+
+
+def test_numeric_python_mapping_keys_do_not_break_diagnostic_checks():
+    """The Python compactor should handle the same key coercion as JSON serialization."""
+    from acco.context_router import compact_json_value
+
+    rows = [{42: {"ok": i != 12, "index": i}} for i in range(24)]
+    result = compact_json_value(rows)
+    assert json.loads(json.dumps(result)) == compact_json_value(json.loads(json.dumps(rows)))

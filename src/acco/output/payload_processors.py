@@ -78,7 +78,7 @@ class JsonPayloadProcessor(_PayloadOnly):
             return False
         try:
             json.loads(text)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return False
         return len(text.splitlines()) > 20 or len(text) > 5000
 
