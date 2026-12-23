@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 from .estimate import estimate_tokens
-from .recovery import RecoveryCapacityError, RecoveryStore
+from .recovery import RecoveryCapacityError, RecoveryStore, recovery_handle
 
 _INTERACTIVE_TAGS = {
     "a",
@@ -325,6 +325,8 @@ def detect_browser_payload_kind(text: str, *, format_hint: str = "auto") -> str:
     if stripped[:1] in "[{":
         try:
             value = json.loads(stripped)
+        except RecursionError:
+            return "json"
         except (TypeError, ValueError):
             value = None
         if looks_like_browser_json(value):
@@ -535,13 +537,18 @@ def compress_browser_payload(
     recovery: RecoveryStore | None = None,
     format_hint: str = "auto",
     min_tokens: int = 0,
+    min_reduction: float = 0.0,
 ) -> BrowserContextResult:
     """Focus captured browser payloads without performing browser/network access."""
+    if not 0 <= min_reduction < 1:
+        raise ValueError("browser min_reduction must be in [0, 1)")
     if min_tokens < 0:
         raise ValueError("browser min_tokens must be nonnegative")
     original_tokens = estimate_tokens(text)
     kind = detect_browser_payload_kind(text, format_hint=format_hint)
-    if original_tokens < min_tokens:
+
+    def unchanged() -> BrowserContextResult:
+        """Return the input verbatim when focusing would be unsafe or unnecessary."""
         return BrowserContextResult(
             text=text,
             changed=False,
@@ -551,6 +558,9 @@ def compress_browser_payload(
             matched_terms=(),
             kind=kind,
         )
+
+    if original_tokens < min_tokens:
+        return unchanged()
 
     if kind == "html":
         parser = _FocusedHTML()
@@ -564,6 +574,8 @@ def compress_browser_payload(
     elif kind == "json":
         try:
             parsed = json.loads(text)
+        except RecursionError:
+            return unchanged()
         except (TypeError, ValueError):
             lines, interactive, structural = _text_lines(text, "text")
             kind = "text"
@@ -583,11 +595,15 @@ def compress_browser_payload(
     omitted = max(0, len(lines) - len(selected))
     if omitted:
         body += f"\n[... {omitted} browser items omitted]"
-    output_tokens = estimate_tokens(body)
+    preview = body
+    if recovery is not None:
+        preview += f"\n[acco recovery: {recovery_handle(b'')}]"
+    output_tokens = estimate_tokens(preview)
     changed = (
         bool(body)
-        and len(body.encode()) < len(text.encode())
+        and len(preview.encode()) < len(text.encode())
         and output_tokens < original_tokens
+        and 1 - output_tokens / original_tokens >= min_reduction
     )
     if not changed:
         return BrowserContextResult(
@@ -639,7 +655,11 @@ def compress_browser_payload(
             )
         body += f"\n[acco recovery: {handle}]"
         output_tokens = estimate_tokens(body)
-        if output_tokens >= original_tokens:
+        if (
+            output_tokens >= original_tokens
+            or 1 - output_tokens / original_tokens < min_reduction
+            or len(body.encode()) >= len(text.encode())
+        ):
             return BrowserContextResult(
                 text=text,
                 changed=False,

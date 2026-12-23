@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -111,10 +112,11 @@ def test_cost_advisor_cli_can_use_fresh_builtin_registry(
 ):
     """The explicit builtin source should price matching measured model usage."""
     monkeypatch.setenv("ACCO_STATE_DIR", str(tmp_path / "state"))
-    monkeypatch.setattr("time.time", lambda: 1_789_992_100)
     root = tmp_path / "repo"
     root.mkdir()
-    _write_turns(root, tmp_path / "state", [_turn() for _ in range(5)])
+    # Use recent telemetry without freezing the registry clock to a past release.
+    now = int(time.time())
+    _write_turns(root, tmp_path / "state", [_turn() | {"recorded_at": now - 60} for _ in range(5)])
 
     assert cost_advisor_main(
         [str(root), "--project-only", "--rates", "builtin", "--json"]

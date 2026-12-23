@@ -31,7 +31,7 @@ def _live_mismatches(registry: dict, source: str) -> list[str]:
     normalized = unescape(source)
     mismatches: list[str] = []
     for model, entry in registry["models"].items():
-        name = re.escape(entry["display_name"])
+        name = re.escape(entry["display_name"]) + r"(?![\w.-])"
         rates = entry["rates"]
         pieces = [_money_pattern(rates[field]) for field in FIELDS]
         pattern = name + r"[^\n]{0,1200}?" + r"[^\n]*?".join(pieces)

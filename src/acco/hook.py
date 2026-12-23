@@ -56,6 +56,7 @@ def _config_from_env(root: Path | None = None) -> HookConfig:
     return HookConfig(
         disabled=settings.disabled,
         delta_enabled=settings.delta,
+        dense_json=settings.dense_json,
         min_lines=settings.min_lines,
         keep_tail=settings.keep_tail,
         max_lines=settings.max_lines,

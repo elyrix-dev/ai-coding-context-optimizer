@@ -74,12 +74,18 @@ The normal output pipeline still gives command-specific processors first
 priority. When the command is unknown, ACCO can now recognize large JSON,
 unified diffs, leveled logs, and large Markdown tables.
 
-The transforms are conservative:
+The pipeline handles each format separately.
 
-- Browser/page payloads reuse ACCO's structural/actionable browser focusing.\n- JSON keeps object/scalar structure and bounds large arrays.
+- Browser payloads retain structural and actionable elements.
+- Large multiline JSON keeps object and scalar structure and bounds large arrays.
+- Below `hooks.min_lines`, successful JSON of at least 4,096 characters can
+  share field names across four or more records with the same ordered keys.
+  `_acco_columns` holds the keys and `_acco_rows` holds all ordered values.
+  This applies to a top-level array or arrays directly inside an object.
+  Set `ACCO_DENSE_JSON=0` to disable this path.
 - Diff compression removes unchanged context but preserves every changed line.
 - Generic logs keep diagnostics plus bounded head/tail context.
-- Tables keep the header and both edges.
+- Tables retain the header and prioritize diagnostic rows.
 
 When used through ACCO hooks/provider transforms, the pre-transform payload
 remains available through ACCO recovery.

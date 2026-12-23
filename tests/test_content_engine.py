@@ -53,3 +53,48 @@ def test_output_result_reports_safety_and_validation():
     assert result.safety_class == SafetyClass.S4_LOSSY_RECOVERABLE
     assert result.requires_recovery is True
     assert result.validation == "bounded-selective"
+
+
+def test_unified_diff_preserves_header_like_edits_and_repeated_changes():
+    """The two diff paths keep exact edit multiplicity, even for long literals."""
+    edits = "+++count\n---count\n+++ b/file\n--- a/file\n" + "+identical\n" * 6 + "+" + "f" * 120 + "\n"
+    raw = (
+        "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,42 +1,49 @@\n"
+        + " context\n" * 40 + edits
+    )
+    for command in ("git diff", "custom-patch"):
+        result = process_output(raw, command)
+        assert result.compressed
+        assert edits in result.text
+    for changed in (
+        edits.replace("+identical\n", "", 1),
+        edits.replace("+++count\n---count", "---count\n+++count"),
+        edits.replace("+++ b/file\n", ""),
+    ):
+        valid, reason = validate_candidate(raw, raw.split(" context")[0] + changed, detect_content(raw))
+        assert not valid
+        assert reason == "changed-diff-lines-missing"
+
+
+def test_binary_and_combined_diffs_are_not_clipped():
+    """Payloads outside unified text hunks should stay byte-identical."""
+    for header in ("diff --git a/a b/a\nGIT binary patch\nliteral 500", "diff --cc a\n@@@ -1 -1 +1 @@@"):
+        raw = header + "\n" + " opaque blob\n" * 120
+        assert process_output(raw, "git diff").text == raw
+
+
+def test_table_and_log_views_never_truncate_diagnostic_rows():
+    """Late or repeated failure evidence cannot be displaced by earlier rows."""
+    for template in ("| {i} | {state} |", "{i},{state}", "{state} task {i}"):
+        lines = [template.format(i=i, state="INFO normal") for i in range(150)]
+        for index in (60, 117):
+            lines[index] = template.format(i=index, state="WARN unique evidence")
+        raw = "\n".join(lines)
+        result = process_output(raw, "custom-report", exit_code=0, max_lines=30)
+        assert result.compressed
+        assert result.text.count("WARN unique evidence") == 2
+
+        for i in range(25, 100):
+            lines[i] = template.format(i=i, state=f"WARN distinct {i}")
+        raw = "\n".join(lines)
+        assert process_output(raw, "custom-report", exit_code=0, max_lines=30).text == raw

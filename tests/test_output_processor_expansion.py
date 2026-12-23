@@ -351,3 +351,19 @@ def test_git_status_long_uses_compact_state_prefixes():
     assert "U deleted: docs/old.md" in result.text
     assert "U modified: src/live.py" in result.text
     assert "? notes/todo.txt" in result.text
+
+
+def test_buildkit_failure_retains_all_interleaved_step_output_and_source_frame():
+    """The causes may precede the ERROR markers and lack standard failure keywords."""
+    lines = ["#4 [builder 1/2] RUN test -e artifact", "#40 [checks 2/2] RUN verify"]
+    lines.extend(f"#5 sha256:{i:064x} 1MB / 1MB done" for i in range(80))
+    lines += [
+        "#4 0.21 artifact absent", "#40 0.22 incompatible target",
+        "#5 WARNING: old format", "#4 ERROR: exit 1", "#40 ERROR: exit 2",
+        "Dockerfile.release:27", "  27 | >>> RUN verify", "ERROR: failed to solve",
+    ]
+    text = "\n".join(lines)
+    result = process_output(text, "docker buildx build .", exit_code=1, max_lines=10)
+    assert result.compressed
+    assert "sha256:" not in result.text
+    assert "\n".join(lines[-8:]) in result.text

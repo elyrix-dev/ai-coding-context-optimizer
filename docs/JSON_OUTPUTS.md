@@ -723,7 +723,7 @@ can relax the static router.
     "provider": "anthropic",
     "currency": "USD",
     "unit": "per_million_tokens",
-    "verified_at": "2026-09-21",
+    "verified_at": "2026-12-23",
     "age_days": 0,
     "max_age_days": 30,
     "fresh": true,
@@ -1460,7 +1460,22 @@ stable warning `code` plus path/detail evidence.
 The legacy benchmark prints the paired benchmark report returned by
 `acco.benchmark.evaluate`. The report contains protocol validity,
 quality/cost results, task-level comparisons, and confidence intervals. Use
-`--require-publishable` when consuming it as evidence for a public claim.
+`--require-publishable` to enforce the frozen protocol. Use `--require-savings`
+to also enforce the [paired quality and savings checks](commands/benchmark.md).
+The report includes `evidence.savings_gate` on every completed evaluation.
+
+```json
+{
+  "passed": false,
+  "failures": ["lost_baseline_success"],
+  "quality_basis": "paired_verifier_outcomes",
+  "regressed_pairs": 1
+}
+```
+
+`comparison.outcomes.regressed_tasks` identifies the affected pairs. A gain
+on another task cannot cancel a regression here. The legacy `claim_allowed`
+field continues to use aggregate success and protocol validity.
 
 ## Durable project knowledge
 

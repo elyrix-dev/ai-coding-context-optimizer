@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 import importlib.util
 import json
 from pathlib import Path
@@ -24,10 +24,10 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_builtin_registry_has_verified_current_core_models():
     """Packaged rates should expose current first-party standard model economics."""
     registry = builtin_registry()
-    status = registry_status(registry, today=date(2026, 9, 21))
+    status = registry_status(registry, today=date.fromisoformat(registry["verified_at"]))
 
     assert status["fresh"] is True
-    assert status["verified_at"] == "2026-09-21"
+    assert status["age_days"] == 0
     assert status["model_count"] == 5
     assert registry["models"]["claude-sonnet-5"]["rates"] == {
         "input": 2.0,
@@ -49,10 +49,10 @@ def test_builtin_rates_include_only_explicit_aliases():
 
 def test_registry_freshness_can_fail_closed():
     """Age checks should become stale deterministically after the configured limit."""
-    status = registry_status(
-        builtin_registry(),
-        today=date(2026, 10, 22),
-    )
+    registry = builtin_registry()
+    verified = date.fromisoformat(registry["verified_at"])
+    assert registry_status(registry, today=verified + timedelta(days=30))["fresh"]
+    status = registry_status(registry, today=verified + timedelta(days=31))
 
     assert status["fresh"] is False
     assert status["age_days"] == 31
@@ -110,7 +110,8 @@ def test_live_source_matcher_detects_changed_rate():
     drifted = matching.replace("$10 / MTok", "$11 / MTok")
 
     assert module._live_mismatches(registry, matching) == []
-    assert module._live_mismatches(registry, drifted) == ["claude-sonnet-5"]
+    newer = matching.replace("Sonnet 5 ", "Sonnet 5.5 ")
+    assert module._live_mismatches(registry, newer + "\n" + drifted) == ["claude-sonnet-5"]
 
 
 def test_pricing_cli_resolves_one_canonical_model(capsys):

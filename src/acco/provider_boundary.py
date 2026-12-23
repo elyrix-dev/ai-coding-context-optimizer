@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+import json
 from typing import Any
+
+from .output.protected import exact_tool, recovery_command, recovery_view
 
 SUPPORTED_PROVIDERS = ("auto", "generic", "anthropic", "openai", "gemini")
 
@@ -179,3 +183,142 @@ def gemini_function_responses(body: dict):
             response = part.get("functionResponse")
             if isinstance(response, dict) and "response" in response:
                 yield response, "response"
+
+
+def _tool_identity(name: str, arguments: Any) -> str:
+    """Protect direct shell recovery requests without recording tool arguments."""
+    if name.lower() in {"bash", "shell", "exec_command", "run_shell_command", "terminal"}:
+        if isinstance(arguments, str) and "acco" in arguments:
+            try:
+                arguments = json.loads(arguments)
+            except (ValueError, RecursionError):
+                pass
+        if isinstance(arguments, dict):
+            arguments = arguments.get("command") or arguments.get("cmd")
+        if isinstance(arguments, str) and recovery_command(arguments):
+            return "recover_context"
+    return name[:96]
+
+
+def _tool_name_index(body: dict) -> dict[str, str]:
+    """Map provider tool-call ids to bounded stable tool names."""
+    names: dict[str, str] = {}
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") == "tool_use":
+                        call_id = block.get("id")
+                        name = block.get("name")
+                        if isinstance(call_id, str) and isinstance(name, str):
+                            names[call_id] = _tool_identity(name, block.get("input"))
+            calls = message.get("tool_calls")
+            if isinstance(calls, list):
+                for call in calls:
+                    if not isinstance(call, dict):
+                        continue
+                    call_id = call.get("id")
+                    function = call.get("function")
+                    name = function.get("name") if isinstance(function, dict) else None
+                    if isinstance(call_id, str) and isinstance(name, str):
+                        names[call_id] = _tool_identity(name, function.get("arguments"))
+    input_items = body.get("input")
+    if isinstance(input_items, list):
+        for item in input_items:
+            if not isinstance(item, dict) or item.get("type") != "function_call":
+                continue
+            call_id = item.get("call_id") or item.get("id")
+            name = item.get("name")
+            if isinstance(call_id, str) and isinstance(name, str):
+                names[call_id] = _tool_identity(name, item.get("arguments"))
+    return names
+
+
+@dataclass(frozen=True)
+class ToolText:
+    """Reference one explicit tool string on a private request copy."""
+
+    parent: dict | list = field(repr=False)
+    key: str | int
+    name: str
+
+    @property
+    def text(self) -> str:
+        """Read the current value, including any earlier exact deduplication."""
+        return self.parent[self.key]
+
+    def replace(self, text: str) -> None:
+        """Update only the tool string, leaving call identifiers and structure intact."""
+        self.parent[self.key] = text
+
+    @property
+    def protected(self) -> bool:
+        """Keep explicit source reads, recovery replies and prior ACCO views intact."""
+        return exact_tool(self.name) or recovery_view(self.text)
+
+
+def tool_texts(body: dict, profile: ProviderRequestProfile) -> Iterator[ToolText]:
+    """Traverse tool outputs once for budgeting, deduplication and compression.
+
+    Explicit error responses must stay available for the next action. User and
+    assistant prose, images and executable tool arguments never enter this stream.
+    """
+    names = _tool_name_index(body)
+
+    def name(call_id: Any, fallback: str) -> str:
+        """Resolve bounded tool names across chat and Responses APIs."""
+        return names.get(call_id, fallback) if isinstance(call_id, str) else fallback
+
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if not isinstance(message, dict) or message.get("is_error"):
+                continue
+            content = message.get("content")
+            if message.get("role") == "tool" and isinstance(content, str):
+                fallback = str(message.get("name") or "openai-tool")
+                yield ToolText(message, "content", name(message.get("tool_call_id"), fallback))
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "tool_result" or block.get("is_error"):
+                    continue
+                tool = name(block.get("tool_use_id"), str(block.get("name") or "anthropic-tool"))
+                result = block.get("content")
+                if isinstance(result, str):
+                    yield ToolText(block, "content", tool)
+                elif isinstance(result, list):
+                    for part in result:
+                        if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                            yield ToolText(part, "text", tool)
+
+    items = body.get("input")
+    if isinstance(items, list):
+        for item in items:
+            if (
+                isinstance(item, dict)
+                and item.get("type") in {"function_call_output", "tool_result"}
+                and isinstance(item.get("output"), str)
+                and not item.get("is_error")
+                and item.get("status") != "failed"
+            ):
+                call_id = item.get("call_id") or item.get("tool_call_id")
+                yield ToolText(item, "output", name(call_id, str(item.get("name") or "openai-response-tool")))
+
+    if profile.provider == "gemini":
+        for parent, key in gemini_function_responses(body):
+            tool = str(parent.get("name") or "gemini-function")
+            result = parent[key]
+            if isinstance(result, str):
+                yield ToolText(parent, key, tool)
+            elif isinstance(result, (dict, list)):
+                if isinstance(result, dict) and result.get("error"):
+                    continue
+                for container, index in iter_gemini_function_response_strings(result):
+                    yield ToolText(container, index, tool)

@@ -48,6 +48,7 @@ class OutputPolicy:
     max_lines: int = 80
     keep_tail: int = 20
     min_reduction: float = 0.02
+    structural_only: bool = False
 
 
 class OutputProcessor(Protocol):

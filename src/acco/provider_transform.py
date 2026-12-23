@@ -17,7 +17,6 @@ from .prefix_cache import (
     PrefixPlan,
     conversation_epoch_key,
     observe_prefix,
-    reusable_history_counts,
     stable_prefix_fingerprint,
 )
 from .provider_cache import (
@@ -34,8 +33,8 @@ from .provider_cost import (
 from .provider_boundary import (
     ProviderRequestProfile,
     detect_provider_request,
-    gemini_function_responses,
-    iter_gemini_function_response_strings,
+    ToolText,
+    tool_texts,
     latest_user_text,
 )
 from .recovery import RecoveryCapacityError, RecoveryStore
@@ -96,72 +95,22 @@ def _json_tokens(value: Any) -> int:
     return estimate_tokens(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
 
-def _tool_result_token_segments(
-    body: dict,
-    profile: ProviderRequestProfile,
-) -> list[int]:
-    """Return content-free token sizes for explicit historical tool-result strings."""
-    segments: list[int] = []
-    messages = body.get("messages")
-    if isinstance(messages, list):
-        for message in messages:
-            if not isinstance(message, dict):
-                continue
-            content = message.get("content")
-            if message.get("role") == "tool" and isinstance(content, str):
-                segments.append(estimate_tokens(content))
-            if isinstance(content, list):
-                for block in content:
-                    if not isinstance(block, dict) or block.get("type") != "tool_result":
-                        continue
-                    value = block.get("content")
-                    if isinstance(value, str):
-                        segments.append(estimate_tokens(value))
-                    elif isinstance(value, list):
-                        for item in value:
-                            if (
-                                isinstance(item, dict)
-                                and item.get("type") == "text"
-                                and isinstance(item.get("text"), str)
-                            ):
-                                segments.append(estimate_tokens(item["text"]))
-
-    input_items = body.get("input")
-    if isinstance(input_items, list):
-        for item in input_items:
-            if (
-                isinstance(item, dict)
-                and item.get("type") in {"function_call_output", "tool_result"}
-                and isinstance(item.get("output"), str)
-            ):
-                segments.append(estimate_tokens(item["output"]))
-
-    if profile.provider == "gemini":
-        for parent, key in gemini_function_responses(body):
-            response = parent[key]
-            if isinstance(response, str):
-                segments.append(estimate_tokens(response))
-            elif isinstance(response, (dict, list)):
-                for leaf_parent, leaf_key in iter_gemini_function_response_strings(response):
-                    segments.append(estimate_tokens(leaf_parent[leaf_key]))
-    return segments
-
-
 def _provider_context_budget(
     body: dict,
     profile: ProviderRequestProfile,
     *,
     total_tokens: int | None,
+    refs: list[ToolText],
 ) -> tuple[ContextBudgetPlan | None, list[int], int]:
     """Plan provider-side schema/tool slices from observed request demand."""
-    segments = _tool_result_token_segments(body, profile)
+    if total_tokens is None:
+        return None, [], 0
+    segments = [estimate_tokens(ref.text) for ref in refs]
     schema_tokens = (
         _json_tokens(body["tools"])
         if isinstance(body.get("tools"), list)
         else 0
     )
-    if total_tokens is None:
-        return None, segments, schema_tokens
     observed = {
         "tool_results": sum(segments),
         "schemas": schema_tokens,
@@ -173,45 +122,6 @@ def _provider_context_budget(
     )
     return plan, segments, schema_tokens
 
-
-def _tool_name_index(body: dict) -> dict[str, str]:
-    """Map provider tool-call ids to bounded stable tool names."""
-    names: dict[str, str] = {}
-    messages = body.get("messages")
-    if isinstance(messages, list):
-        for message in messages:
-            if not isinstance(message, dict):
-                continue
-            content = message.get("content")
-            if isinstance(content, list):
-                for block in content:
-                    if not isinstance(block, dict):
-                        continue
-                    if block.get("type") == "tool_use":
-                        call_id = block.get("id")
-                        name = block.get("name")
-                        if isinstance(call_id, str) and isinstance(name, str):
-                            names[call_id] = name[:96]
-            calls = message.get("tool_calls")
-            if isinstance(calls, list):
-                for call in calls:
-                    if not isinstance(call, dict):
-                        continue
-                    call_id = call.get("id")
-                    function = call.get("function")
-                    name = function.get("name") if isinstance(function, dict) else None
-                    if isinstance(call_id, str) and isinstance(name, str):
-                        names[call_id] = name[:96]
-    input_items = body.get("input")
-    if isinstance(input_items, list):
-        for item in input_items:
-            if not isinstance(item, dict) or item.get("type") != "function_call":
-                continue
-            call_id = item.get("call_id") or item.get("id")
-            name = item.get("name")
-            if isinstance(call_id, str) and isinstance(name, str):
-                names[call_id] = name[:96]
-    return names
 
 def _compress_tool_text(
     text: str,
@@ -237,207 +147,6 @@ def _compress_tool_text(
         result.text,
         result.recovery_handle if result.changed else None,
     )
-
-
-def _transform_content_blocks(
-    blocks: list,
-    *,
-    query: str,
-    recovery: RecoveryStore,
-    min_tokens: int,
-    handles: list[str],
-    tool_names: dict[str, str],
-) -> tuple[list, int]:
-    """Transform Anthropic-style historical tool-result content blocks."""
-    out = []
-    changed = 0
-    for block in blocks:
-        if not isinstance(block, dict) or block.get("type") != "tool_result":
-            out.append(block)
-            continue
-        updated = dict(block)
-        tool_id = updated.get("tool_use_id")
-        tool_key = (
-            tool_names.get(tool_id, "anthropic-tool")
-            if isinstance(tool_id, str)
-            else "anthropic-tool"
-        )
-        content = updated.get("content")
-        if isinstance(content, str):
-            transformed, handle = _compress_tool_text(
-                content,
-                query=query,
-                recovery=recovery,
-                min_tokens=min_tokens,
-                tool_key=tool_key,
-            )
-            updated["content"] = transformed
-            if handle:
-                handles.append(handle)
-                changed += 1
-        elif isinstance(content, list):
-            new_content = []
-            for item in content:
-                if (
-                    isinstance(item, dict)
-                    and item.get("type") == "text"
-                    and isinstance(item.get("text"), str)
-                ):
-                    transformed, handle = _compress_tool_text(
-                        item["text"],
-                        query=query,
-                        recovery=recovery,
-                        min_tokens=min_tokens,
-                        tool_key=tool_key,
-                    )
-                    item = dict(item)
-                    item["text"] = transformed
-                    if handle:
-                        handles.append(handle)
-                        changed += 1
-                new_content.append(item)
-            updated["content"] = new_content
-        out.append(updated)
-    return out, changed
-
-
-def _transform_messages(
-    transformed: dict,
-    *,
-    query: str,
-    recovery: RecoveryStore,
-    min_tokens: int,
-    handles: list[str],
-    tool_names: dict[str, str],
-) -> int:
-    """Transform explicit historical tool outputs deterministically."""
-    messages = transformed.get("messages")
-    if not isinstance(messages, list):
-        return 0
-    changed = 0
-    new_messages = []
-    for message in messages:
-        if not isinstance(message, dict):
-            new_messages.append(message)
-            continue
-        updated = dict(message)
-        content = updated.get("content")
-        if isinstance(content, list):
-            updated["content"], count = _transform_content_blocks(
-                content,
-                query=query,
-                recovery=recovery,
-                min_tokens=min_tokens,
-                handles=handles,
-                tool_names=tool_names,
-            )
-            changed += count
-        if updated.get("role") == "tool" and isinstance(content, str):
-            tool_id = updated.get("tool_call_id")
-            tool_key = (
-                tool_names.get(tool_id, str(updated.get("name") or "openai-tool"))
-                if isinstance(tool_id, str)
-                else str(updated.get("name") or "openai-tool")
-            )
-            updated["content"], handle = _compress_tool_text(
-                content,
-                query=query,
-                recovery=recovery,
-                min_tokens=min_tokens,
-                tool_key=tool_key,
-            )
-            if handle:
-                handles.append(handle)
-                changed += 1
-        new_messages.append(updated)
-    transformed["messages"] = new_messages
-    return changed
-
-
-def _transform_openai_input(
-    transformed: dict,
-    *,
-    query: str,
-    recovery: RecoveryStore,
-    min_tokens: int,
-    handles: list[str],
-    tool_names: dict[str, str],
-) -> int:
-    """Transform OpenAI Responses historical tool outputs deterministically."""
-    input_items = transformed.get("input")
-    if not isinstance(input_items, list):
-        return 0
-    changed = 0
-    new_input = []
-    for item in input_items:
-        if (
-            isinstance(item, dict)
-            and item.get("type") in {"function_call_output", "tool_result"}
-            and isinstance(item.get("output"), str)
-        ):
-            item = dict(item)
-            call_id = item.get("call_id") or item.get("tool_call_id")
-            tool_key = (
-                tool_names.get(call_id, "openai-response-tool")
-                if isinstance(call_id, str)
-                else "openai-response-tool"
-            )
-            item["output"], handle = _compress_tool_text(
-                item["output"],
-                query=query,
-                recovery=recovery,
-                min_tokens=min_tokens,
-                tool_key=tool_key,
-            )
-            if handle:
-                handles.append(handle)
-                changed += 1
-        new_input.append(item)
-    transformed["input"] = new_input
-    return changed
-
-
-def _transform_gemini(
-    transformed: dict,
-    *,
-    query: str,
-    recovery: RecoveryStore,
-    min_tokens: int,
-    handles: list[str],
-) -> int:
-    """Transform long string leaves inside Gemini functionResponse payloads."""
-    changed = 0
-    for parent, key in gemini_function_responses(transformed):
-        response = parent[key]
-        if isinstance(response, str):
-            candidate, handle = _compress_tool_text(
-                response,
-                query=query,
-                recovery=recovery,
-                min_tokens=min_tokens,
-                tool_key=str(parent.get("name") or "gemini-function"),
-            )
-            parent[key] = candidate
-            if handle:
-                handles.append(handle)
-                changed += 1
-            continue
-        if not isinstance(response, (dict, list)):
-            continue
-        for leaf_parent, leaf_key in iter_gemini_function_response_strings(response):
-            value = leaf_parent[leaf_key]
-            candidate, handle = _compress_tool_text(
-                value,
-                query=query,
-                recovery=recovery,
-                min_tokens=min_tokens,
-                tool_key=str(parent.get("name") or "gemini-function"),
-            )
-            leaf_parent[leaf_key] = candidate
-            if handle:
-                handles.append(handle)
-                changed += 1
-    return changed
 
 
 def transform_provider_request(
@@ -468,10 +177,15 @@ def transform_provider_request(
     if not isinstance(body, dict):
         raise ValueError("provider request body must be a JSON object")
     profile = detect_provider_request(provider, body, path=request_path)
-    original_tokens = _json_tokens(body)
-    transformed = deepcopy(body)
+    # A JSON request has independent occurrences even when a Python caller
+    # reused the same dict for several messages. deepcopy preserves aliases,
+    # so replacing a duplicate there could also erase the first occurrence.
+    wire = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+    original_tokens = estimate_tokens(wire)
+    transformed = json.loads(wire)
+    del wire
     recovery = RecoveryStore(root, capacity_bytes=recovery_capacity_bytes)
-    tool_names = _tool_name_index(body)
+    refs = list(tool_texts(transformed, profile))
     handles: list[str] = []
     schema_handle = None
     transformed_segments = 0
@@ -486,6 +200,7 @@ def transform_provider_request(
         body,
         profile,
         total_tokens=context_budget_total_tokens,
+        refs=refs,
     )
     effective_tool_result_min_tokens = tool_result_min_tokens
     compress_schema_for_budget = True
@@ -505,13 +220,6 @@ def transform_provider_request(
                 tool_result_min_tokens,
                 target_per_segment,
             )
-
-    protected_messages = 0
-    protected_input = 0
-    if live_zone and prefix_tracking:
-        protected_messages, protected_input = reusable_history_counts(
-            root, profile.provider, body
-        )
 
     normalized_routing_mode = str(model_routing_mode or "off").strip().lower()
     if normalized_routing_mode not in PROVIDER_MODEL_ROUTING_MODES:
@@ -533,7 +241,10 @@ def transform_provider_request(
             profile,
             recovery=recovery,
             min_tokens=effective_tool_result_min_tokens,
-            enabled=deduplicate_history and not (protected_messages or protected_input),
+            # Recompute in request order. Appending a turn cannot change an
+            # earlier duplicate into a full result or disable later savings.
+            enabled=deduplicate_history,
+            refs=refs,
         )
         if history.segments:
             handles.extend(history.recovery_handles)
@@ -556,30 +267,17 @@ def transform_provider_request(
 
         if compress_tool_results and compress_tools_for_budget:
             query = "" if live_zone else latest_user_text(transformed, profile)
-            transformed_segments += _transform_messages(
-                transformed,
-                query=query,
-                recovery=recovery,
-                min_tokens=effective_tool_result_min_tokens,
-                handles=handles,
-                tool_names=tool_names,
-            )
-            transformed_segments += _transform_openai_input(
-                transformed,
-                query=query,
-                recovery=recovery,
-                min_tokens=effective_tool_result_min_tokens,
-                handles=handles,
-                tool_names=tool_names,
-            )
-            if profile.provider == "gemini":
-                transformed_segments += _transform_gemini(
-                    transformed,
-                    query=query,
-                    recovery=recovery,
-                    min_tokens=effective_tool_result_min_tokens,
-                    handles=handles,
+            for ref in refs:
+                if ref.protected:
+                    continue
+                candidate, handle = _compress_tool_text(
+                    ref.text, query=query, recovery=recovery,
+                    min_tokens=effective_tool_result_min_tokens, tool_key=ref.name,
                 )
+                if handle:
+                    ref.replace(candidate)
+                    handles.append(handle)
+                    transformed_segments += 1
     except RecoveryCapacityError:
         transformed = deepcopy(body)
         handles = []

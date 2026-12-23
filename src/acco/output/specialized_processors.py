@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from .content_engine import diff_evidence
 from .text import filter_text, preprocess
 
 
@@ -95,40 +96,53 @@ class GitDiffProcessor:
     ) -> str:
         """Remove index/context boilerplate while preserving patch semantics."""
         del command, failed, max_lines, keep_tail
-        prepared = preprocess(text)
-        lines = prepared.splitlines()
-        if not any(line.startswith("diff --git ") for line in lines):
-            return prepared
-
-        kept = [
-            line
-            for line in lines
-            if (
-                line.startswith(("diff --git ", "@@ ", "@@@ "))
-                or (line.startswith("+") and not line.startswith("+++"))
-                or (line.startswith("-") and not line.startswith("---"))
-                or line.startswith(
-                    (
-                        "new file mode ",
-                        "deleted file mode ",
-                        "old mode ",
-                        "new mode ",
-                        "similarity index ",
-                        "rename from ",
-                        "rename to ",
-                        "copy from ",
-                        "copy to ",
-                        "Binary files ",
-                        "GIT binary patch",
-                        "\\ No newline at end of file",
-                    )
-                )
-            )
-        ]
+        # Generic normalization can abbreviate hex literals and collapse
+        # repeated edits. Only discard context outside the edit stream.
+        if not re.search(r"(?m)^diff --git ", text):
+            return text
+        kept = diff_evidence(text)
         if not kept:
-            return prepared
+            return text
         candidate = "\n".join(kept) + "\n"
         return candidate if len(candidate.encode()) < len(text.encode()) else text
+
+
+class DockerBuildProcessor(SpecializedLineProcessor):
+    """Keep the entire failing BuildKit step and its Dockerfile source frame."""
+
+    _step = re.compile(r"^(#\d+)\s+")
+    _failure = re.compile(r"^(#\d+)\s+(?:ERROR|FAILED)\b", re.I)
+    _evidence = re.compile(
+        r"^#\d+\s+\[|\b(?:error|failed|fatal|warning|panic|exception|denied)\b", re.I
+    )
+
+    def __init__(self) -> None:
+        """Use the ordinary line processor for builds without numbered failures."""
+        super().__init__(
+            "docker-build", 32, r"^\s*docker\s+(?:build|buildx\s+build)\b",
+            r"(?:^#\d+\s+\[|\b(?:ERROR|FAILED|CACHED|DONE)\b|error:|warning:|Successfully|exporting)",
+            "docker build", True, 90,
+        )
+
+    def compress(self, command: str, text: str, *, failed: bool, max_lines: int, keep_tail: int) -> str:
+        """Drop unrelated step progress, preserving interleaved failed steps in order."""
+        lines = text.splitlines()
+        failures = {match[1] for line in lines if (match := self._failure.match(line))}
+        if not failures:
+            return super().compress(
+                command, text, failed=failed, max_lines=max_lines, keep_tail=keep_tail
+            )
+        kept = []
+        for line in lines:
+            step = self._step.match(line)
+            if step is None or step[1] in failures or self._evidence.search(line):
+                kept.append(line)
+        if len(kept) == len(lines):
+            return text
+        return (
+            f"[filtered docker build: {len(lines) - len(kept)} other step lines omitted]\n"
+            + "\n".join(kept) + "\n"
+        )
 
 
 class GoBuildProcessor:
@@ -215,7 +229,6 @@ _SPECS = [
     ("git-show", 25, r"^\s*git\b.*\bshow\b", r"^(?:commit |Author:|Date:|diff --git |index |--- |\+\+\+ |@@|[+-](?![+-]))", "git show", False, 120, True),
     ("git-branch", 26, r"^\s*git\s+branch\b", r".+", "git branch", False, 80, False),
     ("git-remote", 27, r"^\s*git\b.*\b(?:push|pull|fetch|remote)\b", r"(?:^From |^To |->|\[new |\[rejected\]|up.to.date|fast-forward|error:|fatal:|warning:)", "git remote", True, 80, False),
-    ("docker-build", 32, r"^\s*docker\s+(?:build|buildx\s+build)\b", r"(?:^#\d+\s+\[|\b(?:ERROR|FAILED|CACHED|DONE)\b|error:|warning:|Successfully|exporting)", "docker build", True, 90, False),
     ("docker-ps", 32, r"^\s*docker\s+(?:container\s+)?(?:ps|ls)\b", r".+", "docker ps", False, 70, False),
     ("docker-compose", 32, r"^\s*(?:docker\s+compose|docker-compose)\b", r"(?:\b(?:Created|Started|Running|Healthy|Exited|Stopped|ERROR|Error|failed)\b|^\S+\s+\|)", "docker compose", True, 90, False),
     ("docker-inspect", 32, r"^\s*docker\s+(?:container\s+)?inspect\b", r".+", "docker inspect", False, 90, False),
@@ -244,6 +257,7 @@ def extended_processors() -> list:
     """Return the 28 specialized processors added to the core inventory."""
     return [
         GitDiffProcessor(),
+        DockerBuildProcessor(),
         GoBuildProcessor(),
         GoTestProcessor(),
         *[SpecializedLineProcessor(*spec) for spec in _SPECS],

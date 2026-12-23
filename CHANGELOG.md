@@ -1,5 +1,17 @@
 # Unreleased
 
+- Pack repeated keys in dense JSON while keeping every row. Set
+  `ACCO_DENSE_JSON=0` to disable packing below the normal line threshold.
+- Keep duplicate tool results compact as histories grow. Protect explicit
+  reads, errors and recovery requests across hook and provider transforms.
+- Preserve ordered diff edits, late and nested failures and failing Docker
+  source lines. Include recovery instructions when deciding whether to shrink output.
+- Add `acco benchmark --require-savings` to detect lost solves and require
+  supported reductions in tokens, total cost and cost per success. Check
+  declared repeat counts and add a [local replay](docs/COST_REDUCTION_PLAN.md).
+- Reverify standard Claude rates, match exact model names and isolate host
+  setup tests from developer configuration.
+
 # 1.24.0 - 2026-09-30
 
 - **Added local learned tool-field importance.** Structured JSON tool outputs can

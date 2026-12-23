@@ -116,6 +116,7 @@ read_max_lines = 220
 reread = false
 delta = false
 min_lines = 40
+dense_json = true
 keep_tail = 15
 allow = []
 

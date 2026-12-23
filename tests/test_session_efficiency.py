@@ -295,3 +295,14 @@ def test_repeat_command_detection_does_not_count_previous_turns(
         original_text="1 passed",
         delivered_text="1 passed",
     ) is None
+
+
+def test_output_dedup_needs_visible_session_history(tmp_path):
+    """Missing or reset session history cannot establish a prior visible result."""
+    text = "evidence " * 300
+    for _ in range(2):
+        assert deduplicate_output(tmp_path, "ls", text, session_id=None) is None
+    for source in ("startup", "compact", "clear"):
+        start_session(tmp_path, session_id="a", source=source)
+        assert deduplicate_output(tmp_path, "ls", text, session_id="a") is None
+        assert deduplicate_output(tmp_path, "ls", text, session_id="a") is not None

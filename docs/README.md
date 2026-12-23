@@ -22,6 +22,7 @@ Use this page as the documentation map for the current ACCO release.
 - [Integrations](../INTEGRATIONS.md) — Claude Code, Cursor, Codex, OpenCode, OpenClaw, Hermes, Copilot, Antigravity, MCP, and host lifecycle.
 - [Output optimization](../OUTPUT_OPTIMIZATION.md) — failure-aware compression, diagnostic Delta, and preservation rules.
 - [Benchmarking](../BENCHMARKING.md) — deterministic retrieval evaluation and paired cost-per-success experiments.
+- [Cost reduction plan](COST_REDUCTION_PLAN.md) — project review, local replay results, remaining quality risks and release criteria.
 - [Validation](../VALIDATION.md) — what has actually been run, frozen holdouts, and evidence limits.
 
 ## Contribute and operate

@@ -5,23 +5,33 @@ Evaluate recorded paired tasks with supplied model rates.
 ## Synopsis
 
 ```bash
-acco benchmark <manifest> [--rates FILE] [--require-publishable] [--print-task-definition-hash]
+acco benchmark <manifest> --rates FILE [--require-publishable] [--require-savings]
+acco benchmark <manifest> --print-task-definition-hash
 ```
 
 ## Arguments and options
 
 - `manifest` — paired benchmark artifact.
-- `--rates` pricing JSON; required unless printing the task-definition hash.
+- `--rates` supplies pricing JSON and is required for evaluation.
 - `--require-publishable` enforces frozen broad-protocol requirements.
+- `--require-savings` checks the same protocol and the paired outcomes. It
+  requires at least one shared solve and zero lost baseline solves. The
+  95% task-cluster intervals for total token reduction, total cost reduction
+  and cost-per-success reduction must all have positive lower bounds.
 - `--print-task-definition-hash` prints the freeze hash without evaluating costs.
 
 ## Exit codes
 
-`0` success; `1` malformed evidence/pricing or failed publication requirements.
+Exit code `0` means the requested checks passed. Code `1` indicates malformed
+evidence, invalid rates or a failed requirement. Use `--require-savings`
+alone to retain the JSON report on a failed savings or protocol check.
+Malformed inputs and `--require-publishable` protocol failures stop evaluation
+before the report is printed.
 
 ## Output contract
 
-JSON when evaluating; a single hash when printing the task-definition hash. See [Machine-readable contracts](../JSON_OUTPUTS.md#legacy-benchmark-always-json).
+Evaluation returns JSON. Printing the task-definition hash returns one hash.
+See [Machine-readable contracts](../JSON_OUTPUTS.md#legacy-benchmark-always-json).
 
 When experiment runs contain ACCO 1.24 runtime evidence, the JSON result also
 includes `evidence.runtime_activation`: enabled-run coverage, raw event/tool

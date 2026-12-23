@@ -546,15 +546,13 @@ def cmd_benchmark(args):
             return 0
         if not args.rates:
             raise ValueError("--rates is required unless --print-task-definition-hash is used")
-        print(json.dumps(
-            evaluate(
-                args.manifest,
-                args.rates,
-                require_publishable=args.require_publishable,
-            ),
-            indent=2,
-        ))
-        return 0
+        report = evaluate(
+            args.manifest,
+            args.rates,
+            require_publishable=args.require_publishable,
+        )
+        print(json.dumps(report, indent=2))
+        return int(args.require_savings and not report["evidence"]["savings_gate"]["passed"])
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"benchmark error: {exc}", file=sys.stderr)
         return 1
@@ -730,7 +728,12 @@ def main(argv: list[str] | None = None) -> int:
         "--require-publishable", action="store_true",
         help="require frozen >=20-task, >=3-trial independently verified evidence",
     )
-    bench.add_argument(
+    evaluation = bench.add_mutually_exclusive_group()
+    evaluation.add_argument(
+        "--require-savings", action="store_true",
+        help="require the frozen protocol, zero lost baseline successes and positive 95%% lower bounds for token, cost and cost-per-success reductions",
+    )
+    evaluation.add_argument(
         "--print-task-definition-hash", action="store_true",
         help="print the hash to freeze before any paid benchmark run",
     )
