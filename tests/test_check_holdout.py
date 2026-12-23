@@ -63,5 +63,5 @@ def test_frozen_holdout_floor_gates_scoped_symbol_recall():
         (root / "benchmarks" / "holdout-external.floor.json").read_text()
     )
 
-    assert spec["floor"]["mean_symbol_recall_in_expected_files"] == pytest.approx(2 / 3)
+    assert spec["floor"]["mean_symbol_recall_in_expected_files"] == 1.0
     assert spec["target"]["mean_symbol_recall_in_expected_files"] == 1.0

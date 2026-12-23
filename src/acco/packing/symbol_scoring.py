@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import re
 
@@ -20,6 +20,7 @@ from .query_analysis import (
     _query_parameter_count,
     _signature_has_implementation,
     _signature_parameter_count,
+    _transposed_members,
 )
 
 
@@ -54,6 +55,8 @@ class _SymbolScope:
     desired_parameter_count: int | None
     declaration_preference: str | None
     exact_mentions: frozenset = frozenset()
+    transposed_members: frozenset[tuple[str, str]] = frozenset()
+    body_hits: dict[tuple[str, int], set[str]] = field(default_factory=dict)
 
     def key(self, symbol) -> tuple[str, int]:
         """Return key for symbol scope."""
@@ -137,10 +140,12 @@ def _corpus_term_weights(scope: _SymbolScope) -> dict[str, float]:
     doc_freq: Counter[str] = Counter()
     for symbol in scope.definitions:
         key = scope.key(symbol)
+        body = scope.body_terms(symbol)
+        scope.body_hits[key] = scope.positive_query_terms & body
         all_terms = (
             scope.identifier_terms_by_symbol[key]
             | scope.signature_terms_by_symbol[key]
-            | scope.body_terms(symbol)
+            | body
         )
         for term in all_terms:
             doc_freq[term] += 1
@@ -205,6 +210,7 @@ def _build_symbol_scope(
         desired_parameter_count=_query_parameter_count(query_text),
         declaration_preference=_query_declaration_preference(query_text),
         exact_mentions=_query_code_mentions(query_text),
+        transposed_members=_transposed_members(query_text, definitions),
     )
     if not (target_symbol or "").lower() and definitions:
         scope.term_weight = _corpus_term_weights(scope)
@@ -214,6 +220,56 @@ def _build_symbol_scope(
 # Common API verbs that are also ordinary natural-language imperatives
 # ("build a compact outline"), so they carry less identifier evidence.
 _ACTION_TERMS = frozenset({"add", "build", "create", "use"})
+
+
+def _attached_doc(lines: list[str], start: int) -> str:
+    """Read only a short documentation comment touching the declaration."""
+    if start < 2 or start > len(lines):
+        return ""
+    adjacent = lines[max(0, start - 17):start - 1]
+    previous = adjacent[-1].strip()
+    if previous.startswith("///"):
+        comments = []
+        for line in reversed(adjacent):
+            stripped = line.strip()
+            if not stripped.startswith("///"):
+                break
+            comments.append(stripped[3:].strip())
+        block = "\n".join(reversed(comments))
+    elif previous.endswith("*/"):
+        block = "\n".join(adjacent).rstrip()
+        opening = block.rfind("/**")
+        if opening < 0 or "*/" in block[opening:-2]:
+            return ""
+        if block[block.rfind("\n", 0, opening) + 1:opening].strip():
+            return ""
+        block = block[opening:]
+    else:
+        return ""
+    # Examples can mention unrelated APIs. Use only the leading description.
+    return block[:600].split("```", 1)[0]
+
+
+def _corroborating_bonus(scope: _SymbolScope, symbol) -> float:
+    """Break close matches when a second concept supports a leaf-name hit.
+
+    For example, "turn the title into a slug" supports slugifyTitle. Avoid
+    expanding every query or giving a common suffix independent rank credit.
+    """
+    leaf = scope.leaf_terms_by_symbol[scope.key(symbol)]
+    query = scope.positive_query_terms
+    if not (leaf & query) - _ACTION_TERMS:
+        return 0.0
+    extra = query - scope.identifier_terms_by_symbol[scope.key(symbol)] - _ACTION_TERMS
+    if not extra:
+        return 0.0
+    if any(len(t) >= 7 and t.endswith(("ify", "ize", "ise")) and t[:-3] in extra
+           for t in leaf - query):
+        return 18.0
+    doc = _attached_doc(scope.source_lines, symbol.start_line)
+    if doc and extra.intersection(symbol_terms(doc)):
+        return 12.0
+    return 0.0
 
 
 def _lexical_symbol_score(
@@ -305,7 +361,11 @@ def _explicit_member_bonus(scope: _SymbolScope, symbol) -> float:
         parent_leaf
         and (parent_leaf, symbol.name.lower()) in scope.explicit_member_hints
     )
-    return 120.0 if explicit else 0.0
+    if explicit:
+        return 120.0
+    if (symbol.parent, symbol.name) in scope.transposed_members:
+        return 60.0
+    return 0.0
 
 
 def _family_signature_bonus(
@@ -461,7 +521,7 @@ def _score_symbol(scope: _SymbolScope, symbol, wanted: str) -> float:
 
     identifier_hits = scope.positive_query_terms & identifier_name_terms
     signature_hits = scope.positive_query_terms & signature_name_terms
-    body_hits = scope.positive_query_terms & scope.body_terms(symbol)
+    body_hits = scope.body_hits.get(key, set())
 
     score = _lexical_symbol_score(
         scope, identifier_hits, signature_hits, body_hits,
@@ -470,6 +530,7 @@ def _score_symbol(scope: _SymbolScope, symbol, wanted: str) -> float:
 
     score += _explicit_member_bonus(scope, symbol)
     score += _exact_mention_bonus(scope, symbol)
+    score += _corroborating_bonus(scope, symbol)
     score += _family_signature_bonus(scope, symbol, signature_hits, family_size)
     score += _generic_arity_delta(scope, symbol, family_size)
     if family_size > 1:

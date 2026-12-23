@@ -69,3 +69,24 @@ def test_context_browser_reuses_real_ranker_and_reports_fuzzy_correction(tmp_pat
     assert any('refreshSession@' in label for label in report['files'][0]['symbols'])
     assert report['files'][0]['fuzzy_corrections']['sesion']['term'] == 'session'
     assert 'rotate_token' in report['files'][0]['preview']
+
+
+def test_swapped_letters_require_an_explicit_owner_and_a_unique_member(tmp_path):
+    from acco.packing.query_analysis import _transposed_members
+    from acco.repo_index import record_for_text
+
+    source = "class Catalog:\n    def search(self, query):\n        return self.items\n"
+    (tmp_path / "catalog_impl.py").write_text(source)
+    (tmp_path / "other.py").write_text(source.replace("Catalog", "Other"))
+    query = "how does Catalog serach for an item"
+    defs = record_for_text("catalog.py", source).definitions
+    assert _transposed_members(query, defs) == {("Catalog", "search")}
+    assert not _transposed_members("how to serach for an item", defs)
+    assert not _transposed_members("Catalog search", defs)
+    ambiguous = source + "    def serach(self): pass\n"
+    assert not _transposed_members(query, record_for_text("a.py", ambiguous).definitions)
+    variants = source + "    def sreach(self): pass\n"
+    assert not _transposed_members(query, record_for_text("a.py", variants).definitions)
+    pack = build_context_pack(tmp_path, query, max_tokens=600, changed_boost=False)
+    assert pack.selected_files[0] == "catalog_impl.py"
+    assert any(label.startswith("catalog_impl.py:search@") for label in pack.selected_symbols)

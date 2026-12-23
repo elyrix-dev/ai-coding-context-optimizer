@@ -63,10 +63,49 @@ PYTHONPATH=../acco-control/src python scripts/replay_context_savings.py --encodi
 python scripts/replay_context_savings.py --encoding o200k_base --check
 ```
 
+## Retrieval and call replay
+
+Compared with [the previous merge](https://github.com/elyrix-dev/ai-coding-context-optimizer/commit/bd6a217b882233d89e4ac04fea59408bd4e9316e), the updated packer finds more of the requested symbols in the right files at both tested budgets. It spends roughly the same number of estimated tokens. These results cover 117 tasks in 24 pinned repositories from external suites [1](../benchmarks/holdout-external.json), [2](../benchmarks/holdout-external-2.json), [3](../benchmarks/holdout-external-3.json) and [4](../benchmarks/holdout-external-4.json). All four suites informed development or regression diagnosis.
+
+| Limit per task | Tasks with every expected symbol in its file | Mean symbol recall in expected files | Mean file recall | Total estimated pack tokens |
+| --- | ---: | ---: | ---: | ---: |
+| 6,000 | 80 → 88 | 74.36% → 79.06% | 97.44% → 97.44% | 700,439 → 700,276 |
+| 3,000 | 76 → 87 | 70.51% → 78.63% | 96.58% → 96.58% | 350,094 → 350,143 |
+
+For a common callable name, a match on the full module name can identify the implementation when it adds independent evidence. A test double alone cannot trigger that rule. A single adjacent letter swap in a method name can contribute evidence when the query explicitly names the containing type and there is a unique correction.
+
+At 6,000 tokens both Zod misses were ranking issues within the right files. Short documentation comments and compound operation names help distinguish similar declarations. Including a thin wrapper's uniquely identified helper recovered a Lodash target. Fitting compact declaration windows to the cost of the clipped result recovered targets in Flask, Tornado, Socket.IO and Jinja. The method spelling check recovered an Axum target. No task lost file or scoped symbol recall at either budget. A visible declaration alone cannot establish that the agent has enough evidence to solve the task.
+
+The [offline call replay](../scripts/replay_retrieval_calls.py) replaces model and counting services with deterministic substitutes. The following workloads measure different operations and should be kept separate.
+
+| Workload | Previous | Updated |
+| --- | ---: | ---: |
+| Six Smart Reads with two focused requests, two broader requests and two after an edit | 6 selector calls | 2 selector calls |
+| Cold three-view semantic query including three source chunks | 4 encoder batches | 2 encoder batches |
+| Warm repeat of the same query | 0 batches | 0 batches |
+| One edited chunk out of three | 3 re-embedded | 1 re-embedded |
+| Two distinct inputs counted twice each on one exact counter | 4 count calls | 2 count calls |
+
+All six Reads included the correct function body. The cold semantic query encoded the same six inputs on both revisions. A [loopback test](../tests/test_provider_retries.py) separately verifies that two overlapping, identically keyed text retries can make one upstream call and that subsequent calls start fresh. Actual billed savings and coding success still require a paired live study.
+
+To repeat the call comparison, use an editable installation of the candidate. For each external suite, place its checkouts at the manifest-relative paths and exact revisions it specifies. Run the same command with both source directories and each limit. The holdout check validates the frozen task hash.
+
+```bash
+git worktree add --detach ../acco-before bd6a217b882233d89e4ac04fea59408bd4e9316e
+for source in ../acco-before/src src; do
+  PYTHONPATH="$source" python scripts/replay_retrieval_calls.py
+  for suite in benchmarks/holdout-external{,-2,-3,-4}.json; do
+    for limit in 3000 6000; do
+      PYTHONPATH="$source" acco evaluate "$suite" --require-holdout --max-tokens "$limit"
+    done
+  done
+done
+```
+
 ## Next work in priority order
 
 1. **P0 — Explain the lost solves.** Revisit the six baseline-only trials using the retained run traces where available. Otherwise replay those tasks as development cases. Compare plain, task contract only, hook filtering only and combined configurations. Record the first missing source span, lost diagnostic, extra recovery, early stop or missed verification. Require a regression test for each reproducible omission. Do not use these trials for a new headline.
-2. **P1 — Improve retrieval before cutting budgets.** Investigate the scoped misses on `zod-error-tree` and `zod-email-regex`. Build separate TypeScript fixtures for exports, aliases and similarly named symbols. Trace candidate generation, rank and truncation separately. Keep exact declarations and callers when the result is ambiguous. Advance only if a fresh mixed-language set improves scoped recall at the same budget and existing floors hold.
+2. **P1 — Validate retrieval on unseen tasks.** The two original scoped misses now pass. Freeze a fresh mixed-language set with exports, aliases, overloaded declarations and callers before running either version. Check whether the implementation body and required dependencies are visible, then compare scoped recall and recovery requests at equal budgets.
 3. **P1 — Measure the complete provider path.** Replay Codico sessions with the original model and schemas. Separate hook-only, provider-only and combined runs. Track input, output, cache writes by TTL, cache reads, retries, recovery calls, fallback rate and p95 latency. Reconcile one usage record per provider request. Never sum savings reported independently by hooks and the proxy. Reject prefix churn, missing tool IDs and transformations that increase total task spend.
 4. **P2 — Validate a release candidate on unseen work.** Freeze at least 24 new tasks, three randomized paired trials each, exact host and model, prompts, revisions, limits and independent hidden tests. Isolate histories. Include multi-file edits, failing builds and API-heavy tasks. Keep the plain and optimized arms comparable. Collect a blind patch review for correctness, scope and maintainability. Reserve an explicit spend budget before live execution.
 5. **P2 — Roll out one change at a time.** Start with a small opt-in cohort. Compare cost per verified solve, retries and recovery against the same-model control. Disable the offending feature if a verified regression appears. Keep cheaper-model routing off during this comparison. Recheck pricing with `python scripts/check_pricing_registry.py --live` before the 30-day window expires.

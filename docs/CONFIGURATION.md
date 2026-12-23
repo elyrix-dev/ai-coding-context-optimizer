@@ -304,8 +304,8 @@ transcript tail when available; it is not persisted by the proxy.
 
 | TOML key | Default | Meaning |
 |---|---:|---|
-| `retrieval.cache` | `true` | Reuse completed context packs only when repository content and all keyed retrieval evidence match. |
-| `retrieval.cache_max_entries` | `64` | Maximum project-local cached packs retained before oldest-entry pruning. |
+| `retrieval.cache` | `true` | Reuse matching completed packs and validated Smart Read coordinates. Smart Read reuse expires after 15 minutes. |
+| `retrieval.cache_max_entries` | `64` | Maximum project-local cached packs. Smart Read uses a separate pool of this many slots, capped at 256. |
 
 Cache keys include indexed source digests/index version, query/budget options,
 changed and constrained file sets, feedback, and session working-set state.

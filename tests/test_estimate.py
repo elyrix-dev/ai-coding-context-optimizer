@@ -120,3 +120,30 @@ def test_format_tokens():
     assert format_tokens(999) == "999"
     assert format_tokens(1500) == "1.5k"
     assert format_tokens(2_500_000) == "2.5M"
+
+
+def test_exact_counter_reuses_only_successful_counts_for_same_model_and_provider(monkeypatch):
+    calls = []
+
+    def count(text, model, provider):
+        calls.append((model, provider))
+        if len(calls) == 1:
+            raise RuntimeError("offline")
+        return len(text)
+
+    monkeypatch.setattr("acco.estimate.count_tokens_exact", count)
+    counter = Counter(exact=True, model="first", provider="google")
+    with pytest.raises(RuntimeError, match="offline"):
+        counter.count("sensitive content")
+    assert counter.count("sensitive content") == counter.count("sensitive content", ".py")
+    assert len(calls) == 2
+    counter.count("other content")
+    counter.model = "second"
+    counter.count("sensitive content")
+    counter.provider = "anthropic"
+    counter.count("sensitive content")
+    assert len(calls) == 5
+    assert "sensitive content" not in repr(counter._counts)
+    for n in range(130):
+        counter.count(str(n))
+    assert len(counter._counts) == 128

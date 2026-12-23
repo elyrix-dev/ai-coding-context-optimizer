@@ -10,17 +10,26 @@ into context.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+import hashlib
 import json
 import re
+import time
 from pathlib import Path
 from urllib import parse, request
 
-from .efficiency.store import append_event
-from .estimate import estimate_tokens
-from .skeleton import CODE_SUFFIXES, skeletonize
+from .efficiency.store import _atomic_write, append_event
+from .estimate import estimate_tokens, ratio_for
+from .file_lock import locked_file
+from .runtime_config import settings_for
+from .skeleton import CODE_SUFFIXES, PYTHON_SUFFIXES, skeletonize
+from .snippet import extract_symbol
+from .state import state_dir
+from .syntax import JS_TS, STRUCTURED_EXTRA
 
 _TRANSCRIPT_TAIL_BYTES = 256 * 1024
+_SELECTION_TTL_SECONDS = 900
 _DEFAULT_CHUNK_LINES = 80
 _DEFAULT_OVERLAP_LINES = 20
 _STOPWORDS = {
@@ -183,15 +192,14 @@ def _cap_lines(text: str, *, token_budget: int, suffix: str) -> str:
     if token_budget <= 0:
         return ""
     kept: list[str] = []
-    used = 0
+    # Round once for the whole excerpt. Per-line rounding can exceed the
+    # packet budget by dozens of tokens on files with many short lines.
+    remaining = int(token_budget * ratio_for(suffix))
     for line in text.splitlines():
-        cost = estimate_tokens(line + "\n", suffix)
-        if kept and used + cost > token_budget:
+        if len(line) + 1 > remaining:
             break
-        if not kept and cost > token_budget:
-            return line[: max(1, token_budget * 3)]
         kept.append(line)
-        used += cost
+        remaining -= len(line) + 1
     return "\n".join(kept)
 
 
@@ -221,7 +229,9 @@ def _candidate_evidence(
         if not admitted and used + cost > model_input_tokens:
             allowed = max(300, model_input_tokens - used)
             exact = _cap_lines(exact, token_budget=allowed, suffix=suffix)
-            actual_lines = max(1, len(exact.splitlines()))
+            if not exact:
+                continue
+            actual_lines = len(exact.splitlines())
             end = min(end, start + actual_lines - 1)
             section = f"\n[lines {start}-{end}]\n{exact}"
             cost = estimate_tokens(section, suffix)
@@ -267,10 +277,8 @@ def _validate_selector(
     for item in raw_ranges:
         if not isinstance(item, dict):
             continue
-        try:
-            start = int(item.get("start"))
-            end = int(item.get("end"))
-        except (TypeError, ValueError):
+        start, end = item.get("start"), item.get("end")
+        if type(start) is not int or type(end) is not int:
             continue
         if start < 1 or end < start or start > n_lines:
             continue
@@ -346,7 +354,7 @@ EVIDENCE:
         if not isinstance(text, str):
             return None
         payload = json.loads(_clean_json_text(text))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return _validate_selector(
         payload,
@@ -387,6 +395,84 @@ def _fallback_selection(
     )
 
 
+def _exact_selection(
+    path: Path, content: str, task: str, max_range_lines: int,
+) -> SelectorResult | None:
+    """Resolve one unambiguous code reference using exact parser spans only."""
+    suffix = path.suffix.lower()
+    if not task or suffix not in (PYTHON_SUFFIXES | JS_TS | STRUCTURED_EXTRA):
+        return None
+    if re.search(
+        r"\b(and|or|not|except|instead|compare|callers?|calls?|called|references?|"
+        r"usages?|uses|used|dependencies|tests?)\b", task, re.I,
+    ):
+        return None
+    # Ignore ordinary sentence-initial capitals. Require code syntax or an
+    # unmistakable identifier, and decline requests with multiple references.
+    names = set()
+    for match in re.finditer(r"(?<![\w$.])[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", task):
+        name = match.group()
+        quoted = match.start() and task[match.start() - 1] == "`"
+        called = task[match.end():].lstrip().startswith("(")
+        if quoted or called or re.search(r"[_$]|[a-z][A-Z]", name):
+            names.add(name)
+    if len(names) != 1:
+        return None
+    try:
+        snippet = extract_symbol(content, suffix, names.pop())
+    except (ImportError, ValueError, OSError, RecursionError):
+        return None
+    if snippet is None:
+        return None
+    _, start, end = snippet
+    if not 1 <= end - start + 1 <= max_range_lines:
+        return None
+    return SelectorResult((SelectedRange(start, end),), "exact-symbol")
+
+
+def _cached_selection(
+    root: Path, key: str, choose: Callable[[], SelectorResult | None], *,
+    n_lines: int, max_ranges: int, max_range_lines: int, model: str,
+) -> tuple[SelectorResult | None, bool]:
+    """Reuse only fresh validated coordinates, including across hook processes."""
+    settings = settings_for(root)
+    if not settings.retrieval_cache:
+        return choose(), False
+    project = hashlib.sha256(str(root).encode()).hexdigest()[:24]
+    # Fixed slots cap both data and lock files. A collision is a cache miss.
+    slot = int(key[:8], 16) % min(256, max(1, settings.retrieval_cache_max_entries))
+    path = state_dir() / "read-selections" / project / f"{slot}.json"
+    called = False
+    selected = None
+    try:
+        with locked_file(path.with_suffix(".lock")):
+            try:
+                entry = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError):
+                entry = None
+            if (isinstance(entry, dict) and entry.get("key") == key
+                    and type(entry.get("time")) is int
+                    and 0 <= time.time() - entry["time"] < _SELECTION_TTL_SECONDS):
+                selected = _validate_selector(
+                    entry, n_lines=n_lines, max_ranges=max_ranges,
+                    max_range_lines=max_range_lines, selector=f"ollama:{model}",
+                )
+                if selected:
+                    return selected, True
+            called = True
+            selected = choose()
+            if selected:
+                _atomic_write(path, {
+                    "key": key, "time": int(time.time()),
+                    "ranges": [{"start": r.start, "end": r.end} for r in selected.ranges],
+                })
+    except OSError:
+        # Failure to persist a successful call must never issue a second one.
+        if not called:
+            selected = choose()
+    return selected, False
+
+
 def _render_proxy_result(
     *,
     path: Path,
@@ -394,61 +480,55 @@ def _render_proxy_result(
     selection: SelectorResult,
     target_tokens: int,
     outline_tokens: int,
-) -> str:
-    """Render a bounded packet with non-authoritative orientation and exact excerpts."""
+) -> str | None:
+    """Fit complete source lines and the recovery instruction in the budget."""
     lines = content.splitlines()
     suffix = path.suffix
-    original_tokens = estimate_tokens(content, suffix)
-    target = max(400, target_tokens)
     header = (
         "ACCO SMART READ\n"
         f"file: {path}\n"
-        f"original: {len(lines)} lines, ~{original_tokens} tokens\n"
+        f"original: {len(lines)} lines, ~{estimate_tokens(content, suffix)} tokens\n"
         f"selector: {selection.selector}\n"
-        "No selector-generated prose is forwarded; exact excerpts are authoritative.\n"
+        "No selector-generated prose is forwarded; exact excerpts are authoritative."
     )
-    parts = [header]
-
-    outline = skeletonize(content, suffix, line_numbers=True)
-    bounded_outline = _cap_lines(
-        outline,
-        token_budget=max(150, min(outline_tokens, target // 3)),
-        suffix=suffix,
-    )
-    if bounded_outline:
-        parts.append("STRUCTURAL OUTLINE\n" + bounded_outline)
-
-    current = estimate_tokens("\n\n".join(parts), suffix)
-    exact_sections = 0
-    for selected in selection.ranges:
-        exact = "\n".join(lines[selected.start - 1 : selected.end])
-        section = (
-            f"EXACT SOURCE LINES {selected.start}-{selected.end}\n"
-            f"{exact}"
-        )
-        cost = estimate_tokens("\n\n" + section, suffix)
-        if exact_sections and current + cost > target:
-            continue
-        if not exact_sections and current + cost > target:
-            allowance = max(180, target - current - 40)
-            exact = _cap_lines(exact, token_budget=allowance, suffix=suffix)
-            actual = max(1, len(exact.splitlines()))
-            section = (
-                f"EXACT SOURCE LINES {selected.start}-"
-                f"{min(selected.end, selected.start + actual - 1)}\n{exact}"
-            )
-            cost = estimate_tokens("\n\n" + section, suffix)
-        if current + cost > target:
-            break
-        parts.append(section)
-        current += cost
-        exact_sections += 1
-
-    parts.append(
+    recovery = (
         "RECOVERY: for any omitted implementation bytes, request a bounded Read "
-        "of this file with offset+limit."
+        "of this file with offset+limit.\n"
     )
-    return "\n\n".join(parts).strip() + "\n"
+    sections = []
+    remaining = target_tokens - estimate_tokens(header + "\n\n" + recovery, suffix)
+    for selected in selection.ranges:
+        start, end = selected.start, selected.end
+        exact = "\n".join(lines[start - 1:end])
+        label = f"EXACT SOURCE LINES {start}-{end}\n"
+        if estimate_tokens(label + exact + "\n\n", suffix) > remaining:
+            if selection.selector == "exact-symbol":
+                return None
+            if sections:
+                continue
+            allowance = remaining - estimate_tokens(label + "\n\n", suffix)
+            exact = _cap_lines(exact, token_budget=allowance, suffix=suffix)
+            if not exact.strip():
+                continue
+            end = start + len(exact.split("\n")) - 1
+            label = f"EXACT SOURCE LINES {start}-{end}\n"
+        section = label + exact
+        sections.append(section)
+        remaining -= estimate_tokens(section + "\n\n", suffix)
+
+    if not sections:
+        return None
+    # A structural outline can use spare room, never displace the named body.
+    budget = min(outline_tokens, target_tokens // 3, remaining - 12)
+    if budget > 0:
+        outline = _cap_lines(
+            skeletonize(content, suffix, line_numbers=True),
+            token_budget=budget, suffix=suffix,
+        )
+        if outline:
+            sections.insert(0, "STRUCTURAL OUTLINE\n" + outline)
+    result = "\n\n".join([header, *sections, recovery])
+    return result if estimate_tokens(result, suffix) <= target_tokens else None
 
 
 def proxy_read(
@@ -477,58 +557,89 @@ def proxy_read(
         return None
     suffix = source.suffix
     original_tokens = estimate_tokens(content, suffix)
-    if original_tokens < max(1, min_tokens):
+    if original_tokens < max(1, min_tokens) or original_tokens <= target_tokens:
         return None
 
     task = latest_user_task(transcript_path)
-    evidence = _candidate_evidence(
-        content,
-        suffix=suffix,
-        task=task,
-        model_input_tokens=max(600, model_input_tokens),
-    )
     lines = content.splitlines()
-    selection: SelectorResult | None = None
-    if provider.strip().lower() == "ollama":
-        selection = _ollama_select(
-            endpoint=endpoint,
-            model=model,
-            task=task,
-            path=source,
-            evidence=evidence,
-            n_lines=len(lines),
-            timeout_seconds=timeout_seconds,
-            max_ranges=max_ranges,
-            max_range_lines=max_range_lines,
-        )
-    if selection is None:
-        selection = _fallback_selection(
-            lines,
-            task,
-            max_ranges=max_ranges,
-            max_range_lines=max_range_lines,
+    budget = min(target_tokens, max(400, original_tokens // 2))
+    if not any(line.strip() and estimate_tokens(line, suffix) < budget for line in lines):
+        return None
+
+    def render(selection: SelectorResult) -> str | None:
+        """Fit one selection with the same budget on cold and warm reads."""
+        return _render_proxy_result(
+            path=source, content=content, selection=selection,
+            target_tokens=target_tokens if selection.selector == "exact-symbol" else budget,
+            outline_tokens=max(200, min(700, target_tokens // 3)),
         )
 
-    rendered = _render_proxy_result(
-        path=source,
-        content=content,
-        selection=selection,
-        target_tokens=min(max(400, target_tokens), max(400, original_tokens // 2)),
-        outline_tokens=max(200, min(700, target_tokens // 3)),
-    )
+    selector_attempted = False
+
+    def choose() -> SelectorResult | None:
+        """Build the evidence prompt only when a model request is necessary."""
+        nonlocal selector_attempted
+        selector_attempted = True
+        evidence = _candidate_evidence(
+            content, suffix=suffix, task=task, model_input_tokens=max(600, model_input_tokens),
+        )
+        return _ollama_select(
+            endpoint=endpoint, model=model, task=task, path=source, evidence=evidence,
+            n_lines=len(lines), timeout_seconds=timeout_seconds,
+            max_ranges=max_ranges, max_range_lines=max_range_lines,
+        )
+
+    rendered = None
+    cache_hit = False
+    if provider.strip().lower() == "ollama":
+        # A truncated task may be missing a second target or constraint.
+        complete_task = bool(task) and not task.endswith("…")
+        if complete_task:
+            selection = _exact_selection(source, content, task, max_range_lines)
+            if selection:
+                rendered = render(selection)
+        if not rendered:
+            if complete_task:
+                inputs = [
+                    1, str(source), hashlib.sha256(content.encode()).hexdigest(),
+                    task, endpoint, model, model_input_tokens, target_tokens,
+                    max_ranges, max_range_lines,
+                ]
+                key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+                selection, cache_hit = _cached_selection(
+                    root, key, choose, n_lines=len(lines), model=model,
+                    max_ranges=max_ranges, max_range_lines=max_range_lines,
+                )
+            else:
+                selection = choose()
+            if selection:
+                rendered = render(selection)
+
+    if not rendered:
+        selection = _fallback_selection(
+            lines, task, max_ranges=max_ranges, max_range_lines=max_range_lines,
+        )
+        rendered = render(selection)
+    if not rendered:
+        return None
     delivered_tokens = estimate_tokens(rendered, suffix)
     if delivered_tokens >= original_tokens:
         return None
 
-    append_event(
-        root,
-        {
-            "kind": "saving",
-            "feature": "smart_read_proxy",
-            "estimated_tokens_saved": original_tokens - delivered_tokens,
-            "original_tokens": original_tokens,
-            "delivered_tokens": delivered_tokens,
-            "selector": selection.selector,
-        },
-    )
+    try:
+        append_event(
+            root,
+            {
+                "kind": "saving",
+                "feature": "smart_read_proxy",
+                "estimated_tokens_saved": original_tokens - delivered_tokens,
+                "original_tokens": original_tokens,
+                "delivered_tokens": delivered_tokens,
+                "selector": selection.selector,
+                "selector_attempted": selector_attempted,
+                "selector_cache_hit": cache_hit,
+            },
+        )
+    except OSError:
+        pass  # An unavailable ledger should not discard already verified source.
     return rendered

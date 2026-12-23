@@ -98,6 +98,38 @@ def _query_member_hints(query: str) -> set[tuple[str, str]]:
     return pairs
 
 
+def _transposed_members(query: str, definitions) -> frozenset[tuple[str, str]]:
+    """Resolve a single adjacent letter swap only inside an explicitly named type.
+
+    Keep global vocabulary unchanged. A real member spelling, a short word or
+    more than one possible correction supplies no typo evidence.
+    """
+    words = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", query))
+    owners = {w for w in words if w[0].isupper()}
+    if not owners:
+        return frozenset()
+    members = {
+        (d.parent, d.name) for d in definitions
+        if d.parent in owners and d.kind in {"function", "method"}
+    }
+    if not members:
+        return frozenset()
+    known = {name.lower() for _, name in members}
+    excluded = _query_negative_terms(query)
+    matches = set()
+    for word in words - owners:
+        if not 5 <= len(word) <= 48 or word.lower() in known or word.lower() in excluded:
+            continue
+        swaps = {
+            word[:i] + word[i + 1] + word[i] + word[i + 2:]
+            for i in range(1, len(word) - 1) if word[i] != word[i + 1]
+        }
+        options = {(parent, name) for parent, name in members if name in swaps}
+        if len(options) == 1:
+            matches.update(options)
+    return frozenset(matches)
+
+
 def _query_wants_top_level(query: str) -> bool:
     """Handle query wants top level."""
     return bool(re.search(

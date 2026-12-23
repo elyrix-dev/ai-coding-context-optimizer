@@ -90,9 +90,7 @@ def _prioritized_ranges(
 
     for window in primary:
         add(window)
-    for window in secondary:
-        add(window)
-    return result
+    return _append_uncovered(result, secondary, total)
 
 
 def _append_uncovered(
@@ -102,8 +100,8 @@ def _append_uncovered(
 ) -> list[tuple[int, int]]:
     """Append only the lines of ``extra`` that no existing window covers.
 
-    Unlike _prioritized_ranges this never widens an earlier window in place:
-    merging a low-priority range into a high-priority one moved its source
+    Never widen an earlier window in place. Merging a low-priority
+    range into a high-priority one moved its source
     ahead of later windows and got those clipped instead.
     """
     covered = [(max(1, start), min(total, end)) for start, end in windows]
@@ -232,6 +230,34 @@ def _backfill_candidate(matches: list, selected: list, best_child_symbol: dict):
     return None
 
 
+def _delegated_implementation(scope: _SymbolScope, selected: list):
+    """Follow a thin wrapper's single, locally unambiguous call one hop.
+
+    A public facade often wins by name while its implementation loses to
+    another facade. Require a shared requested name component as well as a
+    parser edge, so a call to a logger or validator is insufficient.
+    """
+    if not selected:
+        return None
+    wrapper = selected[0]
+    if wrapper.kind not in {"function", "method"} or wrapper.end_line - wrapper.start_line >= 12:
+        return None
+    calls = set(wrapper.calls or ()) - {wrapper.name}
+    if len(calls) != 1:
+        return None
+    matches = [symbol for symbol in scope.definitions if symbol.name in calls]
+    if len(matches) != 1 or matches[0] in selected:
+        return None
+    callee = matches[0]
+    if callee.kind not in {"function", "method"} or callee.parent != wrapper.parent:
+        return None
+    leaf = scope.leaf_terms_by_symbol
+    shared = leaf[scope.key(wrapper)] & leaf[scope.key(callee)]
+    if not shared or not (shared & scope.positive_query_terms or wrapper.name in scope.exact_mentions):
+        return None
+    return callee
+
+
 def _symbol_window_plan(
     item: RankedFile, index: RepositoryIndex, query_terms: set[str],
     target_symbol: str | None, symbol_query_text: str | None = None,
@@ -277,6 +303,17 @@ def _symbol_window_plan(
     primary = _render_symbol_windows(
         scope, selected, best_child_symbol, relevant_children_by_parent,
     )
+    delegated = _delegated_implementation(scope, selected) if not wanted else None
+    if delegated is not None:
+        # Preserve both original slots and keep the extra implementation
+        # behind them. A large helper cannot crowd out its public wrapper.
+        windows, labels, identities = primary
+        line = delegated.start_line
+        windows.append((line, min(delegated.end_line, line + 23)))
+        labels.append(f"{scope.rel}:{delegated.name}@{line}")
+        identities.append(
+            f"{scope.rel}:{delegated.qualified or delegated.name}@{delegated.identity_line or line}"
+        )
     backfill_symbol = _backfill_candidate(matches, selected, best_child_symbol)
     if backfill_symbol is None:
         return primary, _EMPTY_WINDOWS
@@ -317,8 +354,7 @@ def _file_section(
     # discovery layer rather than source authority. Parser-backed symbol windows
     # therefore remain first even without an explicit target_symbol; tight
     # per-file budgets clip semantic evidence before exact structural evidence.
-    primary = [*symbol_windows, *semantic]
-    windows = _prioritized_ranges(primary, lexical, len(lines))
+    windows = _prioritized_ranges(symbol_windows, [*semantic, *lexical], len(lines))
     # Backfill is the lowest-priority evidence in the section, so it is
     # rendered after the outline: section fitting clips from the end, and the
     # outline's numbered lines are themselves visible evidence for credited
@@ -408,11 +444,14 @@ def _fit_file_section(
     visible_identities = _visible_symbol_labels(fitted, identities)
     if estimate_tokens(section) <= section_budget:
         return fitted, visible, visible_identities
+    # Fit to the actual cost of the clipped section. Fitting to the larger
+    # allocation first and rejecting the whole alternative on a tiny overrun
+    # needlessly lost declarations whenever the last source lines differed.
     compact = _fit_section(
         _compact_file_section(item, q_terms, context_lines, symbols),
-        section_budget,
+        estimate_tokens(fitted),
     )
-    if not compact or estimate_tokens(compact) > estimate_tokens(fitted):
+    if not compact:
         return fitted, visible, visible_identities
     compact_visible = _visible_symbol_labels(compact, symbols)
     compact_identities = _visible_symbol_labels(compact, identities)

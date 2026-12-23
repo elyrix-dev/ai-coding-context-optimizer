@@ -771,8 +771,10 @@ def test_multiview_query_vectors_are_persisted_for_warm_model_free_reuse(
     first = SemanticVectorIndex(root, index, encoder=encoder)
     initial = first.query(query, top_k=4)
 
-    # One chunk-embedding batch plus one query-vector call per deterministic view.
-    assert len(encoder.calls) == 1 + len(_semantic_query_views(query))
+    # One chunk batch plus a single query batch in deterministic view order.
+    assert len(encoder.calls) == 2
+    assert encoder.calls[1] == _semantic_query_views(query)
+    assert len(encoder.calls[1]) == 3
 
     warm = SemanticVectorIndex(root, index, encoder=FailEncoder())
     repeated = warm.query(query, top_k=4)
@@ -1030,3 +1032,69 @@ def test_semantic_peer_expansion_rejects_single_generic_name_overlap(tmp_path):
     candidate = next(item for item in ranked if item.rel.endswith("AuthProvider.cs"))
     assert candidate.score == 5.0
     assert not any(reason.startswith("semantic-peer:") for reason in candidate.reasons)
+
+
+def test_semantic_skips_empty_and_batches_only_missing_views(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACCO_STATE_DIR", str(tmp_path / "state"))
+    root = tmp_path / "repo"
+    root.mkdir()
+    empty = SemanticVectorIndex(root, build_index(root, persist=False), encoder=FailEncoder())
+    assert empty.query("find billing records") == []
+
+    (root / "billing.py").write_text("def invoice():\n    return 0\n")
+    encoder = FakeEncoder()
+    semantic = SemanticVectorIndex(root, build_index(root, persist=False), encoder=encoder)
+    clause = "Locate billing records with incorrectly calculated invoice totals."
+    query = clause + " Verify expired credentials are rejected during account renewal."
+    views = _semantic_query_views(query)
+    assert len(views) == 3 and clause in views
+    semantic.query(clause)
+    encoder.calls.clear()
+    hits = semantic.query(query)
+    assert encoder.calls == [[v for v in views if v != clause]]
+    assert semantic.query(query) == hits
+    assert len(encoder.calls) == 1
+
+
+def test_semantic_reuses_unchanged_chunks_inside_edited_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACCO_STATE_DIR", str(tmp_path / "state"))
+    root = tmp_path / "repo"
+    root.mkdir()
+    path = root / "notes.md"
+    lines = [f"source line {i}" for i in range(90)]
+    path.write_text("\n".join(lines))
+    encoder = FakeEncoder()
+
+    def refresh():
+        index = build_index(root, persist=False)
+        return SemanticVectorIndex(root, index, encoder=encoder, chunk_lines=30, overlap=0)
+
+    assert refresh().sync().chunks == 3
+    assert len(encoder.calls[0]) == 3
+    encoder.calls.clear()
+    lines[32] = "invoice billing"
+    path.write_text("\n".join(lines))
+    assert refresh().sync().chunks == 3
+    assert len(encoder.calls) == len(encoder.calls[0]) == 1
+    assert "invoice billing" in encoder.calls[0][0]
+    assert refresh().query("invoice")[0].start_line == 31
+    assert refresh().query("source line")[0].start_line != 31
+
+
+def test_semantic_bad_batch_never_poisons_query_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACCO_STATE_DIR", str(tmp_path / "state"))
+    root = _repo(tmp_path / "repo")
+    encoder = FakeEncoder()
+    semantic = SemanticVectorIndex(root, build_index(root, persist=False), encoder=encoder)
+    semantic.sync()
+    query = ("Locate billing records with incorrectly calculated invoice totals. "
+             "Verify expired credentials are rejected during account renewal.")
+    with monkeypatch.context() as patch:
+        patch.setattr(encoder, "encode", lambda *_a, **_kw: [[1.0, 0.0, 0.0]])
+        with pytest.raises(RuntimeError, match="batch size"):
+            semantic.query(query)
+        patch.setattr(encoder, "encode", lambda texts, **_kw: [[1.0]] * len(texts))
+        with pytest.raises(RuntimeError, match="dimensions"):
+            semantic.query(query)
+    assert semantic.query(query)
+    assert encoder.calls[-1] == _semantic_query_views(query)

@@ -15,7 +15,7 @@ from .repo_index import INDEX_VERSION, RepositoryIndex
 from .state import state_dir
 from .working_set import load_working_set
 
-CACHE_SCHEMA = 1
+CACHE_SCHEMA = 2
 
 
 def repository_fingerprint(index: RepositoryIndex) -> str:

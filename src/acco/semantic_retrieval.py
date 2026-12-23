@@ -338,14 +338,29 @@ def _vector(value) -> list[float]:
     return out
 
 
-def _encode(encoder: Encoder, texts: list[str]) -> list[list[float]]:
+def _encode(
+    encoder: Encoder, texts: list[str], *, dimensions: int = 0,
+) -> list[list[float]]:
     """Encode texts through one normalized local-only model call."""
     if not texts:
         return []
     raw = encoder.encode(texts, normalize_embeddings=True)
     if hasattr(raw, "tolist"):
         raw = raw.tolist()
-    return [_vector(value) for value in raw]
+    if len(raw) != len(texts):
+        raise RuntimeError("embedding encoder returned the wrong batch size")
+    vectors = [_vector(value) for value in raw]
+    expected = dimensions or len(vectors[0])
+    if any(len(vector) != expected for vector in vectors):
+        raise RuntimeError("embedding encoder returned inconsistent dimensions")
+    return vectors
+
+
+def _chunk_id(rel: str, digest: str, start: int, end: int, body_digest: str) -> str:
+    """Identify a rendered embedding input at one span in one file revision."""
+    return hashlib.sha256(
+        f"{rel}\0{digest}\0{start}\0{end}\0{body_digest}".encode()
+    ).hexdigest()
 
 
 def _cosine(left: list[float], right: list[float]) -> float:
@@ -735,7 +750,10 @@ class SemanticVectorIndex:
                 conn.execute("DELETE FROM chunks WHERE path = ?", (stale,))
                 conn.execute("DELETE FROM files WHERE path = ?", (stale,))
 
-            pending: list[tuple[str, str, int, int, str | None, str]] = []
+            pending: list[tuple[str, str, str, int, int, str | None]] = []
+            missing: dict[str, str] = {}
+            vectors: dict[str, str] = {}
+            dimensions = int(_meta(conn).get("dimensions", "0"))
             changed_paths: list[str] = []
             for rel, record in sorted(self.index.records.items()):
                 if existing.get(rel) == record.digest:
@@ -756,6 +774,13 @@ class SemanticVectorIndex:
                         "refresh the repository index and retry"
                     )
                 changed_paths.append(rel)
+                previous = existing.get(rel)
+                prior_vectors = {
+                    row["chunk_id"]: row["vector_json"]
+                    for row in conn.execute(
+                        "SELECT chunk_id, vector_json FROM chunks WHERE path = ?", (rel,)
+                    )
+                } if previous else {}
                 for start, end, body, symbol in _chunk_source(
                     rel,
                     text,
@@ -764,29 +789,24 @@ class SemanticVectorIndex:
                     overlap=self.overlap,
                 ):
                     body_digest = hashlib.sha256(body.encode()).hexdigest()
-                    chunk_id = hashlib.sha256(
-                        (
-                            f"{rel}\0{record.digest}\0{start}\0{end}\0"
-                            f"{body_digest}"
-                        ).encode()
-                    ).hexdigest()
-                    pending.append(
-                        (chunk_id, rel, record.digest, start, end, symbol, body)
-                    )
+                    chunk_id = _chunk_id(rel, record.digest, start, end, body_digest)
+                    pending.append((chunk_id, rel, record.digest, start, end, symbol))
+                    # Reconstruct the prior key with the *current* rendered input.
+                    # Its hash includes the path, signature, parent and source.
+                    if previous:
+                        old_id = _chunk_id(rel, previous, start, end, body_digest)
+                        if old_id in prior_vectors:
+                            vectors[chunk_id] = prior_vectors[old_id]
+                            continue
+                    missing[chunk_id] = body
 
-            vectors = (
-                _encode(
-                    self._get_encoder(),
-                    [item[-1] for item in pending],
+            if missing:
+                encoded = _encode(
+                    self._get_encoder(), list(missing.values()), dimensions=dimensions,
                 )
-                if pending
-                else []
-            )
-            if pending and len(vectors) != len(pending):
-                raise RuntimeError("embedding encoder returned the wrong batch size")
-            dimensions = len(vectors[0]) if vectors else int(_meta(conn).get("dimensions", "0"))
-            if vectors and any(len(vector) != dimensions for vector in vectors):
-                raise RuntimeError("embedding encoder returned inconsistent dimensions")
+                dimensions = len(encoded[0])
+                for key, vector in zip(missing, encoded):
+                    vectors[key] = json.dumps(vector, separators=(",", ":"))
 
             for rel in changed_paths:
                 conn.execute("DELETE FROM chunks WHERE path = ?", (rel,))
@@ -795,8 +815,7 @@ class SemanticVectorIndex:
                     "INSERT OR REPLACE INTO files(path, file_digest) VALUES (?, ?)",
                     (rel, record.digest),
                 )
-            for item, vector in zip(pending, vectors):
-                chunk_id, rel, digest, start, end, symbol, _body = item
+            for chunk_id, rel, digest, start, end, symbol in pending:
                 conn.execute(
                     """
                     INSERT INTO chunks(
@@ -810,7 +829,7 @@ class SemanticVectorIndex:
                         start,
                         end,
                         symbol,
-                        json.dumps(vector, separators=(",", ":")),
+                        vectors[chunk_id],
                     ),
                 )
             if dimensions:
@@ -824,28 +843,38 @@ class SemanticVectorIndex:
         finally:
             conn.close()
 
-    def _query_vector(self, conn: sqlite3.Connection, query: str) -> list[float]:
-        """Return a persistent query vector keyed by exact query and model."""
-        digest = hashlib.sha256(query.encode()).hexdigest()
-        key = hashlib.sha256(
-            f"{self.model}\0{self.model_revision or ''}\0{digest}".encode()
-        ).hexdigest()
-        row = conn.execute(
-            "SELECT query_text_sha256, vector_json FROM query_vectors WHERE query_hash = ?",
-            (key,),
-        ).fetchone()
-        if row is not None and row["query_text_sha256"] == digest:
-            return [float(value) for value in json.loads(row["vector_json"])]
-        vector = _encode(self._get_encoder(), [query])[0]
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO query_vectors(query_hash, query_text_sha256, vector_json)
-            VALUES (?, ?, ?)
-            """,
-            (key, digest, json.dumps(vector, separators=(",", ":"))),
-        )
-        conn.commit()
-        return vector
+    def _query_vectors(
+        self, conn: sqlite3.Connection, views: list[str], dimensions: int,
+    ) -> list[list[float]]:
+        """Encode only missing views in one batch, preserving fusion order."""
+        vectors = {}
+        missing = {}
+        for view in dict.fromkeys(views):
+            digest = hashlib.sha256(view.encode()).hexdigest()
+            key = hashlib.sha256(
+                f"{self.model}\0{self.model_revision or ''}\0{digest}".encode()
+            ).hexdigest()
+            row = conn.execute(
+                "SELECT vector_json FROM query_vectors "
+                "WHERE query_hash = ? AND query_text_sha256 = ?", (key, digest),
+            ).fetchone()
+            if row:
+                vectors[view] = _vector(json.loads(row["vector_json"]))
+            else:
+                missing[view] = (key, digest)
+
+        if missing:
+            batch = _encode(self._get_encoder(), list(missing), dimensions=dimensions)
+            for view, vector in zip(missing, batch):
+                key, digest = missing[view]
+                conn.execute(
+                    "INSERT OR REPLACE INTO query_vectors "
+                    "(query_hash, query_text_sha256, vector_json) VALUES (?, ?, ?)",
+                    (key, digest, json.dumps(vector, separators=(",", ":"))),
+                )
+                vectors[view] = vector
+            conn.commit()
+        return [vectors[view] for view in views]
 
     def _query_ann(
         self,
@@ -992,12 +1021,13 @@ class SemanticVectorIndex:
         views = _semantic_query_views(query)
         if not views:
             return []
-        self.sync()
+        stats = self.sync()
+        if not stats.chunks:
+            return []
         conn = _connect(self.path)
         try:
             per_view_hits: list[list[SemanticHit]] = []
-            for view in views:
-                query_vector = self._query_vector(conn, view)
+            for query_vector in self._query_vectors(conn, views, stats.dimensions):
                 per_view_hits.append(
                     self._query_single(
                         conn,

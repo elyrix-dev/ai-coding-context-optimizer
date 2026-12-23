@@ -14,6 +14,8 @@ provider-reported usage from the actual agent run.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 from pathlib import Path
 
 from .fastpath import estimate_tokens as _fast_estimate_tokens
@@ -172,6 +174,7 @@ class Counter:
         self.exact = exact
         self.model = model
         self.provider = provider
+        self._counts: OrderedDict[tuple[str | None, str, bytes], int] = OrderedDict()
 
     @property
     def label(self) -> str:
@@ -184,12 +187,18 @@ class Counter:
         return self.provider or provider_for_model(self.model)
 
     def count(self, text: str, suffix: str = "") -> int:
-        """Count counter."""
-        if self.exact:
-            return count_tokens_exact(
-                text, self.model, provider=self.provider
-            )
-        return estimate_tokens(text, suffix)
+        """Reuse successful exact counts within this counter without keeping text."""
+        if not self.exact:
+            return estimate_tokens(text, suffix)
+        key = (self.provider, self.model, hashlib.sha256(text.encode("utf-8")).digest())
+        if key in self._counts:
+            self._counts.move_to_end(key)
+            return self._counts[key]
+        count = count_tokens_exact(text, self.model, provider=self.provider)
+        self._counts[key] = count
+        if len(self._counts) > 128:
+            self._counts.popitem(last=False)
+        return count
 
 
 def format_tokens(n: int) -> str:

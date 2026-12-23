@@ -98,3 +98,20 @@ def test_query_is_not_retokenized_once_per_file(tmp_path, monkeypatch):
     rank_files(tmp_path, "resolve the helper for this request", changed_boost=False)
 
     assert len(calls) <= 2
+
+
+def test_full_module_name_disambiguates_a_common_callable(tmp_path):
+    body = "def dispatch_job(): pass\n"
+    for filename in ("engine.py", "other_engine.py", "worker.py"):
+        (tmp_path / filename).write_text(body)
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "engine.py").write_text(body)
+
+    named = rank_files(tmp_path, "engine dispatch job", changed_boost=False)
+    assert _authority(_reasons(named, "engine.py")) > 0
+    assert _authority(_reasons(named, "worker.py")) == 0
+    assert _authority(_reasons(named, "other_engine.py")) == 0
+    assert _authority(_reasons(named, "tests/engine.py")) == 0
+
+    generic = rank_files(tmp_path, "dispatch job", changed_boost=False)
+    assert _authority(_reasons(generic, "engine.py")) == 0

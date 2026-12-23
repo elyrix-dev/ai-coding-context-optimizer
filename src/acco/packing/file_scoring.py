@@ -126,7 +126,13 @@ def _structural_file_authority(
             callable_file_counts is not None
             and callable_file_counts.get(name_lower, 0) > _GENERIC_CALLABLE_MAX_FILES
         ):
-            continue
+            # A common name alone gives no authority. The full module stem
+            # can disambiguate it, but must add independent query evidence.
+            # Test doubles and sample code cannot claim this exception.
+            module = _leaf_identifier_terms(Path(record.path).stem)
+            if (not module - leaf_terms or not module <= query_terms
+                    or file_priority(record.path) == 3):
+                continue
         qualified_terms = _leaf_identifier_terms(symbol.qualified or symbol.name)
         parent_terms = qualified_terms - leaf_terms
         parent_hits = len(parent_terms & query_terms)
@@ -200,6 +206,7 @@ class _FileRankingScope:
     query: str
     structural_authority: Callable = _structural_file_authority
     trace_scores: bool = False
+    transposed_members: frozenset[tuple[str, str]] = frozenset()
 
 
 def _resolve_changed_files(
@@ -307,6 +314,11 @@ def _apply_file_boosts(
         query_terms=scope.authority_terms, explicit_pairs=scope.authority_pairs,
         callable_file_counts=scope.callable_file_counts,
     )
+    if scope.transposed_members and any(
+        (d.parent, d.name) in scope.transposed_members
+        for d in scope.index.records[rel].definitions or []
+    ):
+        authority = max(authority, _MIN_UNDISCOUNTED_STRUCTURAL_AUTHORITY)
     if authority:
         before = score
         score += authority

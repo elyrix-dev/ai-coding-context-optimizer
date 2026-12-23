@@ -56,6 +56,7 @@ from .query_analysis import (
     _query_wants_top_level as _query_wants_top_level,
     _signature_has_implementation as _signature_has_implementation,
     _signature_parameter_count as _signature_parameter_count,
+    _transposed_members,
 )
 
 
@@ -123,6 +124,9 @@ def rank_files(
         authority_terms=set(_symbol_terms_fn(query)),
         authority_pairs=_query_member_hints(query),
         callable_file_counts=_callable_file_counts(index),
+        transposed_members=_transposed_members(
+            query, (d for record in index.records.values() for d in record.definitions or []),
+        ),
         query=query,
         structural_authority=_structural_authority_fn,
         trace_scores=trace_scores,
