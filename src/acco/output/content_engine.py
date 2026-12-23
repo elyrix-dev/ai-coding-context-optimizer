@@ -11,6 +11,7 @@ import re
 from typing import Any
 
 from .contracts import SafetyClass
+from .json_records import parse_tool_json
 
 _LOG = re.compile(
     r"(?im)^(?:\[[^\]]+\]\s*)?"
@@ -63,7 +64,7 @@ def detect_content(text: str) -> ContentProfile:
         except (ValueError, TypeError):
             pass
 
-    if _DIFF.search(text) and "@@" in text:
+    if _DIFF.search(text) or text.startswith(("diff --cc ", "diff --combined ")):
         return ContentProfile("diff", 1.0, SafetyClass.S4_LOSSY_RECOVERABLE)
     if _HTML.search(text):
         return ContentProfile("html", 0.95, SafetyClass.S4_LOSSY_RECOVERABLE)
@@ -114,17 +115,30 @@ def detect_content(text: str) -> ContentProfile:
     return ContentProfile("text", 0.5, SafetyClass.S4_LOSSY_RECOVERABLE)
 
 
-def _changed_diff_lines(text: str) -> set[str]:
-    """Return exact changed lines that a diff compressor must preserve."""
-    return {
-        line
-        for line in text.splitlines()
+def diff_evidence(text: str) -> list[str]:
+    """Preserve file and hunk identity, edit order, multiplicity and metadata.
+
+    A line starting with three plus or minus signs inside a hunk is an edit,
+    even if it looks exactly like a file header.
+    """
+    evidence = []
+    in_hunk = False
+    for line in text.split("\n"):
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@ "):
+            in_hunk = True
         if (
-            (line.startswith("+") and not line.startswith("+++"))
-            or (line.startswith("-") and not line.startswith("---"))
-            or line.startswith("\\ No newline")
-        )
-    }
+            line.startswith(("diff --git ", "@@ ", "\\ No newline"))
+            or (in_hunk and line.startswith(("+", "-")))
+            or line.startswith((
+                "new file mode ", "deleted file mode ", "old mode ", "new mode ",
+                "similarity index ", "dissimilarity index ", "rename from ", "rename to ",
+                "copy from ", "copy to ", "Binary files ",
+            ))
+        ):
+            evidence.append(line)
+    return evidence
 
 
 def _source_contract_lines(text: str) -> set[str]:
@@ -155,14 +169,16 @@ def validate_candidate(
     kind = profile.kind
     if kind == "json":
         try:
+            parse_tool_json(original)
             json.loads(candidate)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return False, "invalid-json"
         return True, "json-valid"
 
     if kind == "diff":
-        missing = _changed_diff_lines(original) - set(candidate.splitlines())
-        if missing:
+        if re.search(r"(?m)^(?:GIT binary patch|diff --(?:cc|combined) |@@@)", original):
+            return False, "unsupported-diff"
+        if diff_evidence(original) != diff_evidence(candidate):
             return False, "changed-diff-lines-missing"
         return True, "diff-changes-preserved"
 

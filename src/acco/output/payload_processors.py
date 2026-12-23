@@ -8,16 +8,16 @@ import json
 import re
 
 from ..browser_context import compress_browser_payload, detect_browser_payload_kind
-from .text import ensure_newline, preprocess
+from .json_records import has_diagnostic, parse_tool_json
+from .text import ensure_newline
 
 _LOG_LINE = re.compile(
     r"(?i)^(?:\[?\d{4}-\d{2}-\d{2}[T ][^\]]*\]?\s*)?"
     r"(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|CRITICAL)\b"
 )
 _IMPORTANT_LOG = re.compile(
-    r"(?i)\b(ERROR|FATAL|CRITICAL|WARN(?:ING)?|exception|traceback|panic|failed)\b"
+    r"(?i)\b(ERROR|FATAL|CRITICAL|WARN(?:ING)?|exception|traceback|panic|fail(?:ed|ure)?|AssertionError)\b"
 )
-_DIFF_HEADER = re.compile(r"^(?:diff --git |index |--- |\+\+\+ |@@ )")
 
 
 class _PayloadOnly:
@@ -65,22 +65,6 @@ class BrowserPagePayloadProcessor(_PayloadOnly):
         return result.text if result.changed else text
 
 
-def _json_anomaly(value) -> bool:
-    """Return whether one JSON record contains likely diagnostic/anomaly evidence."""
-    if not isinstance(value, dict):
-        return False
-    for key, item in value.items():
-        lowered = str(key).lower()
-        if any(token in lowered for token in ("error", "exception", "warning", "failure", "failed")):
-            if item not in (None, False, "", [], {}):
-                return True
-        if lowered in {"status", "state", "level", "severity"}:
-            text = str(item).lower()
-            if text in {"error", "failed", "failure", "fatal", "critical", "warning", "warn"}:
-                return True
-    return False
-
-
 class JsonPayloadProcessor(_PayloadOnly):
     """Compact very large JSON arrays while preserving object/scalar fields."""
 
@@ -109,7 +93,7 @@ class JsonPayloadProcessor(_PayloadOnly):
             edge_indexes.update(range(max(0, len(value) - 4), len(value)))
             anomaly_indexes = {
                 index for index, item in enumerate(value)
-                if _json_anomaly(item)
+                if has_diagnostic(item)
             }
             keep_indexes = sorted(edge_indexes | anomaly_indexes)
             out = []
@@ -142,12 +126,16 @@ class JsonPayloadProcessor(_PayloadOnly):
     ) -> str:
         """Serialize a bounded structural JSON representation."""
         del command, failed, max_lines, keep_tail
-        value = json.loads(text)
-        candidate = json.dumps(
-            self._compact(value),
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        try:
+            value = parse_tool_json(text)
+            candidate = json.dumps(
+                self._compact(value),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            candidate.encode()
+        except (ValueError, RecursionError):
+            return text
         return ensure_newline(candidate) if len(candidate) < len(text) else text
 
 
@@ -186,26 +174,22 @@ class CsvPayloadProcessor(_PayloadOnly):
         budget = max(12, min(max_lines, 50))
         header = rows[0]
         body = rows[1:]
-        important = [
-            row for row in body
-            if _IMPORTANT_LOG.search(" ".join(row))
-        ]
-        head = body[: max(4, budget // 3)]
-        tail = body[-max(3, min(keep_tail, budget // 3)):]
-        selected = []
-        for row in [*head, *important, *tail]:
-            if row not in selected:
-                selected.append(row)
-            if len(selected) >= budget - 2:
-                break
-        if len(selected) >= len(body):
+        head = max(4, budget // 3)
+        tail = max(3, min(keep_tail, budget // 3))
+        indexes = set(range(head)) | set(range(len(body) - tail, len(body)))
+        indexes.update(i for i, row in enumerate(body) if _IMPORTANT_LOG.search(" ".join(row)))
+        if len(indexes) >= len(body) or len(indexes) > budget - 2:
             return text
         out = io.StringIO()
         writer = csv.writer(out, dialect=dialect, lineterminator="\n")
         writer.writerow(header)
-        writer.writerows(selected[: max(1, len(selected) // 2)])
-        writer.writerow([f"... {len(body) - len(selected)} row(s) omitted; exact original recoverable ..."])
-        writer.writerows(selected[max(1, len(selected) // 2):])
+        previous = -1
+        for index in sorted(indexes):
+            gap = index - previous - 1
+            if gap:
+                writer.writerow([f"... {gap} row(s) omitted ...", *([""] * (len(header) - 1))])
+            writer.writerow(body[index])
+            previous = index
         candidate = out.getvalue()
         return candidate if len(candidate) < len(text) else text
 
@@ -247,13 +231,8 @@ class DiffPayloadProcessor(_PayloadOnly):
                 omitted = 0
 
         for line in text.splitlines():
-            changed = (
-                _DIFF_HEADER.match(line)
-                or (line.startswith("+") and not line.startswith("+++"))
-                or (line.startswith("-") and not line.startswith("---"))
-                or line.startswith("\\ No newline")
-            )
-            if changed:
+            # Only space-prefixed context can be omitted from a unified hunk.
+            if not line.startswith(" "):
                 flush()
                 out.append(line)
             else:
@@ -290,20 +269,15 @@ class LogPayloadProcessor(_PayloadOnly):
     ) -> str:
         """Keep diagnostics plus bounded head and tail log evidence."""
         del command, failed
-        lines = preprocess(text).splitlines()
-        important = [
-            line for line in lines
-            if _IMPORTANT_LOG.search(line)
-        ]
-        head = lines[:5]
-        tail = lines[-max(10, keep_tail):]
-        keep = max(20, max_lines)
-        merged: list[str] = []
-        for line in [*head, *important[:keep], *tail]:
-            if line not in merged:
-                merged.append(line)
-        if len(merged) >= len(lines):
+        lines = text.splitlines()
+        indexes = {i for i, line in enumerate(lines) if _IMPORTANT_LOG.search(line)}
+        if len(indexes) > max(20, max_lines):
             return text
+        indexes.update(range(5))
+        indexes.update(range(max(0, len(lines) - max(10, keep_tail)), len(lines)))
+        if len(indexes) >= len(lines):
+            return text
+        merged = [lines[i] for i in sorted(indexes)]
         return (
             f"[filtered generic log: {len(lines)} lines -> {len(merged)} kept]\n"
             + "\n".join(merged)
@@ -342,10 +316,15 @@ class TablePayloadProcessor(_PayloadOnly):
             return text
         head_count = max(4, budget // 2)
         tail_count = max(3, min(keep_tail, budget - head_count - 1))
-        omitted = len(lines) - head_count - tail_count
+        middle = lines[head_count:-tail_count]
+        important = [line for line in middle if _IMPORTANT_LOG.search(line)]
+        omitted = len(middle) - len(important)
+        if not omitted or len(important) > budget:
+            return text
         candidate = [
             *lines[:head_count],
-            f"| ... {omitted} row(s) omitted; recover original for full table ... |",
+            f"| ... {omitted} row(s) omitted across middle ... |",
+            *important,
             *lines[-tail_count:],
         ]
         return "\n".join(candidate) + "\n"

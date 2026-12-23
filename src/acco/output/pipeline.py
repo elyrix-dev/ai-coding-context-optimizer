@@ -5,7 +5,8 @@ from __future__ import annotations
 import re
 
 from .content_engine import detect_content, validate_candidate
-from .contracts import OutputPolicy, OutputResult
+from .contracts import OutputPolicy, OutputResult, SafetyClass
+from .json_records import pack_dense_json
 from .registry import DEFAULT_REGISTRY, ProcessorRegistry
 from .text import recover_critical_lines, strip_ansi
 
@@ -48,8 +49,21 @@ class OutputPipeline:
                 content_kind="empty",
                 validation="unchanged",
             )
-        profile = detect_content(text)
         failed = detect_failure(text, exit_code)
+        if active_policy.structural_only:
+            # Compact short, dense payloads without invoking any selective
+            # command processor. Every value must stay visible on this path.
+            candidate = text if failed else pack_dense_json(text)
+            if len(candidate.encode()) > len(text.encode()) * (1 - active_policy.min_reduction):
+                candidate = text
+            changed = candidate != text
+            return OutputResult(
+                candidate, "payload-json", changed, failed,
+                content_kind="json" if changed else "text",
+                safety_class=SafetyClass.S2_STRUCTURAL_LOSSLESS if changed else SafetyClass.S0_EXACT,
+                validation="json-all-rows" if changed else "unchanged",
+            )
+        profile = detect_content(text)
         processor = self.registry.select(
             command,
             failed=failed,
