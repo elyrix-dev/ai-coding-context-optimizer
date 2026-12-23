@@ -142,12 +142,13 @@ def start_session(
             session["tool_count_turn"] = 0
             session["edits_turn"] = 0
             session["signals_emitted"] = []
+            # Startup and compaction can remove the model's previous copy.
+            session["output_cache"] = {}
             if source == "clear":
                 session["working_files"] = []
                 session["commands"] = []
                 session["failures"] = []
                 session["validations"] = []
-                session["output_cache"] = {}
         session["last_source"] = source
         session["last_activity"] = int(time.time())
 
@@ -224,7 +225,7 @@ def deduplicate_output(
     enabled: bool = True,
 ) -> str | None:
     """Collapse exact repeated command output to a compact deterministic stub."""
-    if not enabled or not command.strip() or not text:
+    if not enabled or not session_id or not command.strip() or not text:
         return None
     tokens = estimate_tokens(text)
     if tokens < DEDUP_MIN_TOKENS:
