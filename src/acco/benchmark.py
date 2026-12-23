@@ -147,11 +147,17 @@ def _publishability_issues(manifest: dict, runs: list[dict]) -> list[str]:
             trials[task_id].add(trial)
         models.add(str(run.get("model", "")).strip())
 
+    design = manifest.get("design")
+    declared_trials = design.get("trials_per_task") if isinstance(design, dict) else None
     for task_id, values in trials.items():
         if len(values) < MIN_PUBLISHABLE_TRIALS_PER_TASK:
             issues.append(
                 f"task {task_id}: need at least {MIN_PUBLISHABLE_TRIALS_PER_TASK} "
                 f"paired trials; found {len(values)}"
+            )
+        if declared_trials is not None and len(values) != declared_trials:
+            issues.append(
+                f"task {task_id}: expected {declared_trials} frozen trials; found {len(values)}"
             )
 
     models.discard("")
@@ -162,6 +168,31 @@ def _publishability_issues(manifest: dict, runs: list[dict]) -> list[str]:
         )
 
     return list(dict.fromkeys(issues))
+
+
+def _savings_gate(comparison: dict, protocol_issues: list[str]) -> dict:
+    """Require paired verifier preservation and supported token and cost savings."""
+    failures = []
+    if protocol_issues:
+        failures.append("invalid_protocol")
+    if comparison["outcomes"]["regressed_tasks"]:
+        failures.append("lost_baseline_success")
+    if not comparison["outcomes"]["both_success"]:
+        failures.append("no_shared_success")
+    for metric in ("total_token_reduction", "cost_reduction", "cost_per_success_reduction"):
+        point = comparison["delta"][metric]
+        interval = comparison["confidence"]["intervals"].get(metric)
+        if not (
+            point is not None and math.isfinite(point) and point > 0
+            and interval and math.isfinite(interval[0]) and interval[0] > 0
+        ):
+            failures.append(f"unsupported_{metric}")
+    return {
+        "passed": not failures,
+        "failures": failures,
+        "quality_basis": "paired_verifier_outcomes",
+        "regressed_pairs": len(comparison["outcomes"]["regressed_tasks"]),
+    }
 
 
 def evaluate(
@@ -342,7 +373,8 @@ def evaluate(
         "evidence": {
             "protocol_valid": not protocol_issues,
             "protocol_issues": protocol_issues,
-            "claim_allowed": not protocol_issues and comparable,
+            "claim_allowed": not protocol_issues and bool(comparable),
+            "savings_gate": _savings_gate(comparison, protocol_issues),
             "statistically_supported_cost_per_success_reduction": statistically_supported,
             "minimum_publishable_tasks": MIN_PUBLISHABLE_TASKS,
             "minimum_publishable_trials_per_task": MIN_PUBLISHABLE_TRIALS_PER_TASK,

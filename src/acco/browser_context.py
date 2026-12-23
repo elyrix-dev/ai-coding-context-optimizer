@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 from .estimate import estimate_tokens
-from .recovery import RecoveryCapacityError, RecoveryStore
+from .recovery import RecoveryCapacityError, RecoveryStore, recovery_handle
 
 _INTERACTIVE_TAGS = {
     "a",
@@ -535,8 +535,11 @@ def compress_browser_payload(
     recovery: RecoveryStore | None = None,
     format_hint: str = "auto",
     min_tokens: int = 0,
+    min_reduction: float = 0.0,
 ) -> BrowserContextResult:
     """Focus captured browser payloads without performing browser/network access."""
+    if not 0 <= min_reduction < 1:
+        raise ValueError("browser min_reduction must be in [0, 1)")
     if min_tokens < 0:
         raise ValueError("browser min_tokens must be nonnegative")
     original_tokens = estimate_tokens(text)
@@ -583,11 +586,15 @@ def compress_browser_payload(
     omitted = max(0, len(lines) - len(selected))
     if omitted:
         body += f"\n[... {omitted} browser items omitted]"
-    output_tokens = estimate_tokens(body)
+    preview = body
+    if recovery is not None:
+        preview += f"\n[acco recovery: {recovery_handle(b'')}]"
+    output_tokens = estimate_tokens(preview)
     changed = (
         bool(body)
-        and len(body.encode()) < len(text.encode())
+        and len(preview.encode()) < len(text.encode())
         and output_tokens < original_tokens
+        and 1 - output_tokens / original_tokens >= min_reduction
     )
     if not changed:
         return BrowserContextResult(
@@ -639,7 +646,11 @@ def compress_browser_payload(
             )
         body += f"\n[acco recovery: {handle}]"
         output_tokens = estimate_tokens(body)
-        if output_tokens >= original_tokens:
+        if (
+            output_tokens >= original_tokens
+            or 1 - output_tokens / original_tokens < min_reduction
+            or len(body.encode()) >= len(text.encode())
+        ):
             return BrowserContextResult(
                 text=text,
                 changed=False,

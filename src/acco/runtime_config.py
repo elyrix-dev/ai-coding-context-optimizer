@@ -88,6 +88,7 @@ class RuntimeSettings:
     provider_model_routing_min_savings: float = 0.05
     context_budget_enabled: bool = False
     context_budget_total_tokens: int = 12000
+    dense_json: bool = True
 
 
 def find_project_config(start: Path | None = None) -> Path | None:
@@ -243,6 +244,7 @@ def _load_file(start: Path | None = None) -> RuntimeSettings:
         reread=_bool(hooks.get("reread"), False),
         allow=allow_tuple,
         delta=_bool(hooks.get("delta"), False),
+        dense_json=_bool(hooks.get("dense_json"), True),
         min_lines=_positive_int(hooks.get("min_lines"), 40),
         max_lines=_optional_positive_int(hooks.get("max_lines"), None),
         keep_tail=max(0, keep_tail),
@@ -489,6 +491,7 @@ def settings_for(start: Path | None = None) -> RuntimeSettings:
         reread=_env_bool("ACCO_REREAD", base.reread),
         allow=allow,
         delta=_env_bool("ACCO_DELTA", base.delta),
+        dense_json=_env_bool("ACCO_DENSE_JSON", base.dense_json),
         min_lines=int(min_lines or base.min_lines),
         max_lines=max_lines,
         keep_tail=int(keep_tail if keep_tail is not None else base.keep_tail),

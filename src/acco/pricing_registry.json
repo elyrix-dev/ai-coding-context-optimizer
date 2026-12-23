@@ -3,7 +3,7 @@
   "provider": "anthropic",
   "currency": "USD",
   "unit": "per_million_tokens",
-  "verified_at": "2026-09-21",
+  "verified_at": "2026-12-23",
   "max_age_days": 30,
   "source_url": "https://platform.claude.com/docs/en/about-claude/pricing",
   "source_markdown_url": "https://platform.claude.com/docs/en/about-claude/pricing.md",

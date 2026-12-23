@@ -243,6 +243,7 @@ def normalize_payload(host: str, event: str, payload: dict) -> dict:
             and canonical_tool
             not in {"Bash", "Grep", "WebFetch", "WebSearch", "Read", "Write", "Edit"}
         ):
+            normalized["original_tool_name"] = raw_tool
             canonical_tool = "GenericOutput"
         normalized["tool_name"] = canonical_tool
         normalized["tool_input"] = _parse_mapping(

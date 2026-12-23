@@ -10,9 +10,7 @@ These controls are deliberately conservative:
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 from pathlib import Path
-from typing import Any
 
 from .efficiency.store import append_event
 from .estimate import estimate_tokens
@@ -24,8 +22,8 @@ from .model_routing import (
 )
 from .provider_boundary import (
     ProviderRequestProfile,
-    gemini_function_responses,
-    iter_gemini_function_response_strings,
+    ToolText,
+    tool_texts,
 )
 from .recovery import RecoveryStore
 
@@ -49,62 +47,6 @@ class HistoryDedupResult:
     recovery_handles: tuple[str, ...] = ()
 
 
-def _tool_text_refs(
-    body: dict,
-    profile: ProviderRequestProfile,
-) -> list[tuple[Any, Any, str]]:
-    """Return mutable references to explicit historical tool-result strings."""
-    refs: list[tuple[Any, Any, str]] = []
-
-    messages = body.get("messages")
-    if isinstance(messages, list):
-        for message in messages:
-            if not isinstance(message, dict):
-                continue
-            content = message.get("content")
-            if isinstance(content, list):
-                for block in content:
-                    if not isinstance(block, dict) or block.get("type") != "tool_result":
-                        continue
-                    block_content = block.get("content")
-                    if isinstance(block_content, str):
-                        refs.append((block, "content", block_content))
-                    elif isinstance(block_content, list):
-                        for item in block_content:
-                            if (
-                                isinstance(item, dict)
-                                and item.get("type") == "text"
-                                and isinstance(item.get("text"), str)
-                            ):
-                                refs.append((item, "text", item["text"]))
-            if message.get("role") == "tool" and isinstance(content, str):
-                refs.append((message, "content", content))
-
-    input_items = body.get("input")
-    if isinstance(input_items, list):
-        for item in input_items:
-            if (
-                isinstance(item, dict)
-                and item.get("type") in {"function_call_output", "tool_result"}
-                and isinstance(item.get("output"), str)
-            ):
-                refs.append((item, "output", item["output"]))
-
-    if profile.provider == "gemini":
-        for parent, key in gemini_function_responses(body):
-            response = parent[key]
-            if isinstance(response, str):
-                refs.append((parent, key, response))
-                continue
-            if not isinstance(response, (dict, list)):
-                continue
-            for leaf_parent, leaf_key in iter_gemini_function_response_strings(response):
-                value = leaf_parent[leaf_key]
-                if isinstance(value, str):
-                    refs.append((leaf_parent, leaf_key, value))
-    return refs
-
-
 def deduplicate_provider_history(
     body: dict,
     profile: ProviderRequestProfile,
@@ -112,6 +54,7 @@ def deduplicate_provider_history(
     recovery: RecoveryStore,
     min_tokens: int,
     enabled: bool = True,
+    refs: list[ToolText] | None = None,
 ) -> HistoryDedupResult:
     """Collapse later exact copies of large historical tool results.
 
@@ -120,21 +63,26 @@ def deduplicate_provider_history(
     """
     if not enabled:
         return HistoryDedupResult()
+    # Use the original strings as keys. Python retains references, compares
+    # exact text on hash matches and avoids allocating UTF-8 copies per turn.
     seen: dict[str, str | None] = {}
     handles: list[str] = []
     saved = 0
     segments = 0
 
-    for parent, key, text in _tool_text_refs(body, profile):
+    references = refs if refs is not None else tool_texts(body, profile)
+    for ref in references:
+        if ref.protected:
+            continue
+        text = ref.text
         original_tokens = estimate_tokens(text)
         if original_tokens < min_tokens:
             continue
-        digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
-        if digest not in seen:
-            seen[digest] = None
+        if text not in seen:
+            seen[text] = None
             continue
 
-        handle = seen[digest]
+        handle = seen[text]
         if handle is None:
             handle = recovery.put(
                 text,
@@ -144,15 +92,15 @@ def deduplicate_provider_history(
                     "provider": profile.provider,
                 },
             )
-            seen[digest] = handle
+            seen[text] = handle
         marker = (
-            "[acco exact duplicate tool result omitted: identical bytes appeared "
-            f"earlier in this request; recover {handle}]"
+            "[acco exact duplicate tool result omitted: same original as "
+            f"an earlier result; recover {handle}]"
         )
         replacement_tokens = estimate_tokens(marker)
         if replacement_tokens >= original_tokens:
             continue
-        parent[key] = marker
+        ref.replace(marker)
         handles.append(handle)
         segments += 1
         saved += original_tokens - replacement_tokens

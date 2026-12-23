@@ -9,10 +9,11 @@ import json
 import re
 from typing import Any
 
-from .browser_context import compress_browser_payload, detect_browser_payload_kind
+from .browser_context import compress_browser_payload, detect_browser_payload_kind, looks_like_browser_json
 from .estimate import estimate_tokens
+from .output.json_records import diagnostic_field, has_diagnostic, parse_tool_json
 from .output.pipeline import process_output
-from .recovery import RecoveryCapacityError, RecoveryStore
+from .recovery import RecoveryCapacityError, RecoveryStore, object_recovery_handle, recovery_handle
 from .tool_field_learning import important_field_names, observe_tool_json
 
 _WORD = re.compile(r"[A-Za-z0-9_./:@-]{2,}")
@@ -22,7 +23,7 @@ _LOG_HINT = re.compile(
 )
 _HTML_HINT = re.compile(r"<(?:html|body|div|table|form|button|a|input)\b", re.I)
 _SEARCH_HINT = re.compile(r"(?m)^(?:[^\n:]+:\d+(?::\d+)?:|https?://\S+)")
-_CRITICAL = re.compile(r"(?i)(error|exception|fail|fatal|panic|traceback|assert|caused by)")
+_CRITICAL = re.compile(r"(?i)(error|exception|fail|fatal|panic|traceback|assert|caused by|\b(?:critical|warn(?:ing)?)\b)")
 
 
 @dataclass(frozen=True)
@@ -60,19 +61,21 @@ def detect_context_kind(text: str) -> str:
     stripped = text.lstrip()
     if not stripped:
         return "plain"
+    if stripped.startswith(("[", "{")):
+        try:
+            value = json.loads(stripped)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            return "browser-json" if looks_like_browser_json(value) else "json"
+    # A diff containing HTML tags or log statements is still a patch.
+    if re.search(r"(?m)^diff --(?:git|cc|combined) ", text):
+        return "plain"
     browser_kind = detect_browser_payload_kind(text)
     if browser_kind == "html":
         return "html"
     if browser_kind == "ax":
         return "browser-ax"
-    if browser_kind == "json":
-        return "browser-json"
-    if stripped[:1] in "[{":
-        try:
-            json.loads(stripped)
-            return "json"
-        except (ValueError, TypeError):
-            pass
     lines = [line for line in text.splitlines() if line.strip()]
     if len(lines) >= 4:
         first = lines[0]
@@ -104,7 +107,11 @@ def _compact_json_value(
 ) -> Any:
     """Compact large JSON containers while retaining schema and focused samples."""
     important = important_fields or set()
+    if isinstance(value, dict) and any(diagnostic_field(str(k), v) for k, v in value.items()):
+        return value
     if depth >= 4:
+        if has_diagnostic(value):
+            return value
         if isinstance(value, dict):
             learned = {
                 str(key): item
@@ -148,7 +155,7 @@ def _compact_json_value(
             selected = [
                 (key, item)
                 for key, item in items
-                if str(key) in selected_key_set
+                if str(key) in selected_key_set or has_diagnostic(item)
             ]
             omitted = len(items) - len(selected)
         compacted = {
@@ -169,35 +176,40 @@ def _compact_json_value(
                 _compact_json_value(item, query_terms, depth + 1, important)
                 for item in value
             ]
-        learned = [
-            item
-            for item in value
-            if isinstance(item, dict)
-            and any(
-                str(key) in important
-                and item.get(key) not in (None, "", False, [], {})
-                for key in item
-            )
-        ][:4]
-        focused = [item for item in value if _contains_terms(item, query_terms)][:6]
-        samples: list[Any] = []
-        for item in [*learned, *focused, *value[:3]]:
-            if not any(item == existing for existing in samples):
-                samples.append(item)
-            if len(samples) >= 6:
-                break
-        if not learned and not focused and len(value) > 3 and len(samples) < 6:
-            samples.append(value[-1])
+        # Select positions rather than comparing rows. Equal records may
+        # describe different failures. Mandatory evidence never competes
+        # with optional samples, tool hints or common query terms.
+        critical: set[int] = set()
+        learned: list[int] = []
+        focused: list[int] = []
+        for index, item in enumerate(value):
+            if has_diagnostic(item):
+                critical.add(index)
+            elif important and len(learned) < 4 and isinstance(item, dict) and any(
+                str(key) in important and field not in (None, "", False, [], {})
+                for key, field in item.items()
+            ):
+                learned.append(index)
+            if len(focused) < 6 and _contains_terms(item, query_terms):
+                focused.append(index)
+        optional = list(dict.fromkeys([*learned, *focused, 0, 1, 2]))[:6]
+        if not learned and not focused:
+            optional.append(len(value) - 1)
+        indices = sorted(critical.union(optional))
+        if len(indices) == len(value):
+            return value
         return {
             "_acco": {
                 "type": "list",
                 "items": len(value),
-                "shown": len(samples),
+                "shown": len(indices),
                 "focused": bool(focused),
             },
             "items": [
-                _compact_json_value(item, query_terms, depth + 1, important)
-                for item in samples
+                value[i] if i in critical else _compact_json_value(
+                    value[i], query_terms, depth + 1, important
+                )
+                for i in indices
             ],
         }
     return value
@@ -218,43 +230,29 @@ def compact_json_value(
     return _compact_json_value(value, _terms(query), important_fields=important_fields)
 
 
-def _compress_json(
-    text: str,
-    query: str,
-    *,
-    important_fields: set[str] | None = None,
-) -> tuple[str, dict[str, Any]]:
-    """Return a compact structural JSON representation."""
-    try:
-        value = json.loads(text)
-    except (ValueError, TypeError):
-        return text, {}
-    compact = compact_json_value(value, query=query, important_fields=important_fields)
-    candidate = json.dumps(compact, ensure_ascii=False, separators=(",", ":")) + "\n"
-    return candidate, {"json_root": type(value).__name__}
-
-
 def _compress_log(text: str, query: str, max_lines: int) -> tuple[str, dict[str, Any]]:
     """Retain log diagnostics, query matches, and bounded head/tail context."""
     lines = text.splitlines()
     if len(lines) <= max_lines:
         return text, {}
     query_terms = _terms(query)
-    selected: set[int] = set(range(min(12, len(lines))))
-    selected.update(range(max(0, len(lines) - 12), len(lines)))
-    critical = 0
+    selected = {i for i, line in enumerate(lines) if _CRITICAL.search(line)}
+    critical = len(selected)
+    if critical > max_lines:
+        return text, {"critical_lines": critical, "focused_lines": 0}
+    edge = min(12, (max_lines - critical) // 2)
+    selected.update(range(edge))
+    selected.update(range(len(lines) - edge, len(lines)))
     focused = 0
     for index, line in enumerate(lines):
-        lowered = line.lower()
-        if _CRITICAL.search(line):
-            selected.add(index)
-            critical += 1
-        elif query_terms and any(term in lowered for term in query_terms):
-            selected.add(index)
-            focused += 1
         if len(selected) >= max_lines:
             break
-    ordered = sorted(selected)[:max_lines]
+        if index not in selected and query_terms:
+            lowered = line.lower()
+            if any(term in lowered for term in query_terms):
+                selected.add(index)
+                focused += 1
+    ordered = sorted(selected) or [len(lines) - 1]
     body = [
         f"[acco log: {len(lines)} lines -> {len(ordered)} retained]",
         *(lines[index] for index in ordered),
@@ -283,30 +281,33 @@ def _compress_table(text: str, query: str, max_lines: int) -> tuple[str, dict[st
         rows = list(csv.reader(StringIO(text), delimiter=delimiter))
     except csv.Error:
         return text, {}
-    if len(rows) <= max_lines or not rows:
+    if len(rows) <= max_lines or not rows or max_lines < 2:
         return text, {}
     query_terms = _terms(query)
     header = rows[0]
-    focused = [
-        row for row in rows[1:]
-        if query_terms and any(term in " ".join(row).lower() for term in query_terms)
-    ][: max(0, max_lines - 2)]
-    remaining = max(0, max_lines - 1 - len(focused))
-    samples = focused + rows[1 : 1 + remaining]
-    unique: list[list[str]] = []
-    seen: set[tuple[str, ...]] = set()
-    for row in samples:
-        key = tuple(row)
-        if key in seen:
-            continue
-        seen.add(key)
-        unique.append(row)
+    selected = {0}
+    focused = []
+    for index, row in enumerate(rows[1:], 1):
+        content = " ".join(row)
+        if _CRITICAL.search(content):
+            selected.add(index)
+        elif query_terms and len(focused) < max_lines:
+            lowered = content.lower()
+            if any(term in lowered for term in query_terms):
+                focused.append(index)
+    if len(selected) > max_lines:
+        return text, {"rows": len(rows) - 1, "shown": len(rows) - 1}
+    for index in [*focused, len(rows) - 1, *range(1, max_lines)]:
+        if len(selected) >= max_lines:
+            break
+        selected.add(index)
+    shown = [rows[index] for index in sorted(selected) if index]
     output = StringIO()
     writer = csv.writer(output, delimiter=delimiter, lineterminator="\n")
     writer.writerow(header)
-    writer.writerows(unique)
-    output.write(f"[acco table: {len(rows) - 1} rows -> {len(unique)} shown]\n")
-    return output.getvalue(), {"rows": len(rows) - 1, "shown": len(unique)}
+    writer.writerows(shown)
+    output.write(f"[acco table: {len(rows) - 1} rows -> {len(shown)} shown]\n")
+    return output.getvalue(), {"rows": len(rows) - 1, "shown": len(shown)}
 
 
 def _compress_search_results(text: str, query: str, max_lines: int) -> tuple[str, dict[str, Any]]:
@@ -318,7 +319,8 @@ def _compress_search_results(text: str, query: str, max_lines: int) -> tuple[str
         line for line in unique
         if query_terms and any(term in line.lower() for term in query_terms)
     ]
-    remainder = [line for line in unique if line not in set(focused)]
+    focused_lines = set(focused)
+    remainder = [line for line in unique if line not in focused_lines]
     kept = (focused + remainder)[:max_lines]
     if len(kept) >= len(lines):
         return text, {}
@@ -385,6 +387,7 @@ def route_context(
             max_lines=max_lines,
             recovery=recovery,
             format_hint=format_hint,
+            min_reduction=min_reduction,
         )
         return ContextRouteResult(
             browser.text,
@@ -405,19 +408,25 @@ def route_context(
     learned_fields: set[str] = set()
     if kind == "json":
         try:
-            parsed_json = json.loads(text)
+            parsed_json = parse_tool_json(text)
+        except (ValueError, RecursionError):
+            return ContextRouteResult(text, kind, False, original_tokens, original_tokens, None, {})
+        try:
             observe_tool_json(recovery.root, tool_key, parsed_json)
             learned_fields = important_field_names(recovery.root, tool_key)
         except (ValueError, TypeError, OSError):
-            parsed_json = None
             learned_fields = set()
-        candidate, metadata = _compress_json(
-            text,
-            query,
-            important_fields=learned_fields,
-        )
-        metadata["tool_key"] = tool_key
-        metadata["learned_field_hints"] = len(learned_fields)
+        try:
+            compact = compact_json_value(parsed_json, query=query, important_fields=learned_fields)
+            candidate = json.dumps(compact, ensure_ascii=False, separators=(",", ":")) + "\n"
+            candidate.encode()
+        except (ValueError, RecursionError):
+            return ContextRouteResult(text, kind, False, original_tokens, original_tokens, None, {})
+        metadata = {
+            "json_root": type(parsed_json).__name__,
+            "tool_key": tool_key,
+            "learned_field_hints": len(learned_fields),
+        }
     elif kind == "table":
         candidate, metadata = _compress_table(text, query, max_lines)
     elif kind == "log":
@@ -427,17 +436,23 @@ def route_context(
     else:
         candidate, metadata = _compress_plain(text, command, max_lines)
 
-    candidate_tokens = estimate_tokens(candidate)
-    reduction = (
-        0.0 if not original_tokens
-        else 1.0 - candidate_tokens / original_tokens
-    )
-    if (
-        candidate == text
-        or len(candidate.encode()) >= len(text.encode())
-        or candidate_tokens >= original_tokens
-        or reduction < min_reduction
-    ):
+    def render(handle: str, typed: str | None = None) -> str:
+        """Count the same recovery instructions the model will actually see."""
+        suffix = f"; selective: {typed}" if typed else ""
+        return candidate.rstrip("\n") + f"\n[acco recovery: {handle}{suffix}]\n"
+
+    def fits(view: str) -> bool:
+        """Require a material net token reduction and no byte expansion."""
+        tokens = estimate_tokens(view)
+        return (
+            tokens < original_tokens
+            and 1 - tokens / original_tokens >= min_reduction
+            and len(view.encode()) < len(text.encode())
+        )
+
+    # Both handle formats are fixed width. Do not use any of the no-eviction
+    # recovery store for a view that would fail after instructions are added.
+    if candidate == text or not fits(render(recovery_handle(b""))):
         return ContextRouteResult(
             text, kind, False, original_tokens, original_tokens, None, metadata
         )
@@ -453,7 +468,7 @@ def route_context(
             text, kind, False, original_tokens, original_tokens, None, metadata
         )
     typed_handle = None
-    if kind == "json" and parsed_json is not None:
+    if kind == "json" and parsed_json is not None and fits(render(handle, object_recovery_handle({}))):
         try:
             typed_handle = recovery.put_object(
                 parsed_json,
@@ -465,20 +480,15 @@ def route_context(
                 },
                 dependencies=[handle],
             )
-        except RecoveryCapacityError:
+        except (RecoveryCapacityError, ValueError):
             typed_handle = None
-        if typed_handle:
-            metadata["typed_recovery_handle"] = typed_handle
-    recovery_marker = f"[acco recovery: {handle}"
-    if typed_handle:
-        recovery_marker += f"; selective: {typed_handle}"
-    recovery_marker += "]"
-    rendered = candidate.rstrip() + "\n" + recovery_marker + "\n"
-    output_tokens = estimate_tokens(rendered)
-    if output_tokens >= original_tokens or len(rendered.encode()) >= len(text.encode()):
+    rendered = render(handle, typed_handle)
+    if not fits(rendered):
         return ContextRouteResult(
             text, kind, False, original_tokens, original_tokens, None, metadata
         )
+    if typed_handle:
+        metadata["typed_recovery_handle"] = typed_handle
     return ContextRouteResult(
-        rendered, kind, True, original_tokens, output_tokens, handle, metadata
+        rendered, kind, True, original_tokens, estimate_tokens(rendered), handle, metadata
     )

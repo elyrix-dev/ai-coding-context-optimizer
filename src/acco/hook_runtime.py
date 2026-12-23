@@ -14,6 +14,7 @@ from typing import Protocol
 
 from .output.contracts import OutputPolicy, OutputResult
 from .output.pipeline import detect_failure
+from .output.protected import exact_tool, recovery_command, recovery_view
 
 HookResponse = tuple[int, dict | None]
 GuardService = Callable[[dict], HookResponse]
@@ -157,6 +158,7 @@ class HookConfig:
     tool_proxy_timeout_seconds: float = 6.0
     tool_proxy_max_ranges: int = 4
     tool_proxy_max_range_lines: int = 80
+    dense_json: bool = True
 
 
 @dataclass(frozen=True)
@@ -249,6 +251,14 @@ class HookRuntime:
         command = str((payload.get("tool_input") or {}).get("command", ""))
         replacement = dict(response)
         original = response["stdout"]
+        # Fetching a page or a full recovery record must not produce another
+        # summary, even on a repeated call or via a generic native MCP tool.
+        if (
+            exact_tool(str(payload.get("original_tool_name") or tool))
+            or recovery_command(command)
+            or recovery_view(original)
+        ):
+            return 0, None
         failed = detect_failure(original, self.exit_code(response))
         n_lines = len(original.splitlines())
         min_lines = max(1, self.config.min_lines)
@@ -263,36 +273,31 @@ class HookRuntime:
             enabled=(
                 self.config.efficiency_enabled
                 and self.config.cross_turn_dedup_enabled
+                and not failed
+                and not response["stderr"]
             ),
         )
         if deduped is not None:
             replacement["stdout"] = deduped
             changed = replacement["stdout"] != original
-        elif n_lines < min_lines:
-            if self.config.delta_enabled:
-                replacement["stdout"], _delta_meta = self.services.apply_delta(
-                    root,
-                    command,
-                    original,
-                    original,
-                    session_id=payload.get("session_id"),
-                )
-                changed = replacement["stdout"] != original
         else:
-            max_lines = self.config.max_lines
-            if max_lines is None:
-                max_lines = cap_for(n_lines)
-            output_result = self.services.output_pipeline.process(
-                original,
-                command,
-                exit_code=self.exit_code(response),
-                policy=OutputPolicy(
-                    max_lines=max(1, max_lines),
-                    keep_tail=keep_tail,
-                ),
-            )
-            replacement["stdout"] = output_result.text
-            if self.config.delta_enabled:
+            short = n_lines < min_lines
+            if not short or (self.config.dense_json and not failed and len(original) >= 4096):
+                max_lines = self.config.max_lines
+                if max_lines is None:
+                    max_lines = cap_for(n_lines)
+                output_result = self.services.output_pipeline.process(
+                    original,
+                    command,
+                    exit_code=self.exit_code(response),
+                    policy=OutputPolicy(
+                        max_lines=max(1, max_lines),
+                        keep_tail=keep_tail,
+                        structural_only=short,
+                    ),
+                )
+                replacement["stdout"] = output_result.text
+            if self.config.delta_enabled and (not short or replacement["stdout"] == original):
                 replacement["stdout"], _delta_meta = self.services.apply_delta(
                     root,
                     command,
@@ -321,14 +326,9 @@ class HookRuntime:
                 }
             return 0, None
 
-        legacy_note = (
-            "\n[acco: filtered output; original saved. "
-            "Retrieve: acco output {id} --stream stdout --offset 1 --limit 80]"
-        )
-        recovery_note = (
-            "\n[acco recovery: {handle}; "
-            "use recover_context or acco recover]"
-        )
+        # The output command defaults to stdout, offset 1 and 80 lines.
+        legacy_note = "\n[acco: filtered output. Page with acco output {id}]"
+        recovery_note = "\n[acco recovery: acco recover {handle}]"
         candidate = (
             replacement["stdout"]
             + legacy_note.format(id="0" * 32)
