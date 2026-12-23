@@ -76,7 +76,7 @@ jobs:
             python_arch: arm64
             asset: linux-arm64
             binary: dist/acco
-          - os: macos-14
+          - os: macos-15
             python_arch: arm64
             asset: macos-arm64
             binary: dist/acco
