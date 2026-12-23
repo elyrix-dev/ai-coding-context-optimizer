@@ -82,3 +82,92 @@ def test_unprofitable_transform_keeps_original_without_handle(tmp_path, monkeypa
     assert result.changed is False
     assert result.text == text
     assert result.recovery_handle is None
+
+
+def test_common_query_cannot_crowd_out_late_diagnostics(tmp_path):
+    """Scan all rows for mandatory evidence before filling the sample budget."""
+    for kind in ("log", "table"):
+        lines = [f"INFO common worker {i} healthy" for i in range(220)]
+        lines[140] = "WARN retry scheduled job_140"
+        lines[180] = "ERROR unexpected job_180"
+        if kind == "table":
+            lines = ["id,state"] + [f"{i},{line}" for i, line in enumerate(lines)]
+        raw = "\n".join(lines)
+        result = route_context(raw, query="common", recovery=RecoveryStore(tmp_path), max_lines=30)
+        assert result.kind == kind
+        assert result.changed
+        assert "job_140" in result.text and "job_180" in result.text
+        assert result.text.index("job_140") < result.text.index("job_180")
+
+
+def test_diagnostics_over_budget_pass_through(tmp_path):
+    """Do not hide evidence when a selective view cannot fit it all."""
+    raw = "\n".join(f"ERROR unique {i}" for i in range(180))
+    store = RecoveryStore(tmp_path)
+    result = route_context(raw, recovery=store, max_lines=25)
+    assert not result.changed and result.text == raw
+    assert not store.path.exists()
+
+
+def test_nested_json_failures_survive_wide_and_deep_sampling(tmp_path):
+    """Queries, field hints and depth cutoffs cannot displace failed records."""
+    from acco.output import process_output
+
+    rows = [{"id": i, "value": "common " * 12} for i in range(210)]
+    for i, field in enumerate([{"status": "error"}, {"success": False}, {"http_status": 503}], 121):
+        rows[i] = {"id": i, "nested": [{"response": {"validation": field}}], "proof": f"proof-{i}"}
+    data = {f"field-{i}": "noise" for i in range(24)}
+    data["last"] = rows
+    text = json.dumps(data, indent=2)
+    store = RecoveryStore(tmp_path)
+    routed = route_context(text, query="common", recovery=store)
+    pipeline = process_output(text, "export-records", exit_code=0)
+    assert pipeline.compressed and routed.changed
+    for delivered in [pipeline.text, routed.text]:
+        for i in range(121, 124):
+            assert f"proof-{i}" in delivered
+    assert store.get(routed.recovery_handle).payload.decode() == text
+    selective = routed.metadata["typed_recovery_handle"]
+    assert store.select(selective, pointer="/last/123/proof")["value"] == "proof-123"
+
+
+def test_invalid_or_ambiguous_json_does_not_change(tmp_path):
+    """Non-finite, repeated and reserved values must not silently change meaning."""
+    for field in ('"id":1,"id":2', '"n":NaN', '"x":0.1234567890123456789', '"_acco":true'):
+        text = "{" + field + ', "rows":' + json.dumps(list(range(900))) + "}"
+        store = RecoveryStore(tmp_path)
+        result = route_context(text, recovery=store)
+        assert not result.changed and result.text == text
+        assert not store.path.exists()
+
+
+def test_net_savings_gate_includes_recovery_before_writing(tmp_path):
+    """A marker may erase a marginal gain or disqualify an optional typed view."""
+    from acco.estimate import estimate_tokens
+    from acco.recovery import recovery_handle
+
+    store = RecoveryStore(tmp_path)
+    text = json.dumps([{"i": i} for i in range(90)])
+    sample = route_context(text, recovery=RecoveryStore(tmp_path / "control"))
+    view = sample.text.split("\n[acco recovery:")[0]
+    byte_view = view + f"\n[acco recovery: {recovery_handle(b'')}]\n"
+    original = estimate_tokens(text)
+    byte_ratio = 1 - estimate_tokens(byte_view) / original
+    raw_ratio = 1 - estimate_tokens(view) / original
+    full_ratio = 1 - sample.output_tokens / original
+    assert full_ratio < byte_ratio < raw_ratio
+    refused = route_context(text, recovery=store, min_reduction=(raw_ratio + byte_ratio) / 2)
+    assert not refused.changed and not store.path.exists()
+    byte_only = route_context(text, recovery=store, min_reduction=(full_ratio + byte_ratio) / 2)
+    assert byte_only.changed and byte_only.recovery_handle
+    assert "typed_recovery_handle" not in byte_only.metadata
+    assert store.get(byte_only.recovery_handle).payload.decode() == text
+
+
+def test_browser_router_honors_net_floor(tmp_path):
+    """Browser specialization must not bypass the caller's saving threshold."""
+    text = "<html><body>" + "".join(f"<p>item {i}</p>" for i in range(300)) + "</body></html>"
+    store = RecoveryStore(tmp_path)
+    result = route_context(text, recovery=store, max_lines=25, min_reduction=0.999)
+    assert not result.changed and not store.path.exists()
+    assert result.text == text

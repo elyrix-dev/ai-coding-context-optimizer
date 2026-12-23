@@ -99,6 +99,7 @@ def test_setup_all_detects_new_native_hook_hosts(tmp_path):
     result = setup_integrations(
         root,
         ("all",),
+        home=tmp_path / "home",
         which=_which({"gemini", "qwen"}),
     )
 

@@ -416,3 +416,17 @@ def test_codex_mcp_result_uses_generic_recoverable_output_pipeline(
     compact = result["hookSpecificOutput"]["additionalContext"]
     assert len(compact) < len(original)
     assert "acco recovery:" in compact
+
+
+def test_codex_mcp_recovery_preserves_full_requested_payload(tmp_path):
+    """Native generic-result support must not clip explicitly recovered evidence."""
+    result = run_native_hook(
+        "codex", "PostToolUse", {
+            "cwd": str(tmp_path),
+            "session_id": "recover",
+            "tool_name": "mcp__acco__recover_context",
+            "tool_input": {"handle": "tsr_" + "1" * 32},
+            "tool_response": _large_output(),
+        },
+    )
+    assert not result

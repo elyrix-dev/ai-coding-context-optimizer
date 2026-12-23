@@ -93,3 +93,106 @@ def test_live_zone_leaves_cache_hot_openai_history_byte_identical(tmp_path, monk
     assert second_result.deduplicated_segments == 0
     assert second_result.prefix.reused is True
 
+
+def test_warm_history_dedup_is_stable_and_includes_new_copies(tmp_path):
+    """Repeated history must keep the original prefix and deduplicate new copies."""
+    from acco.recovery import RecoveryStore
+
+    raw = "repeated payload " * 480
+    items = [
+        {"type": "function_call_output", "call_id": str(i), "output": raw}
+        for i in range(3)
+    ]
+    first = {"input": [*items[:2], {"role": "user", "content": "first"}]}
+    second = {"input": [*first["input"], items[2], {"role": "user", "content": "next"}]}
+    before = json.dumps(second)
+    cold = transform_provider_request(tmp_path, "openai", first)
+    warm = transform_provider_request(tmp_path, "openai", second)
+    replay = transform_provider_request(tmp_path, "openai", second)
+
+    assert cold.deduplicated_segments == 1
+    assert warm.deduplicated_segments == replay.deduplicated_segments == 2
+    assert warm.prefix.reuse_mode == "extended"
+    assert replay.prefix.reuse_mode == "exact"
+    assert warm.body["input"][:3] == cold.body["input"]
+    assert warm.body["input"][3]["output"] == cold.body["input"][1]["output"]
+    assert warm.body == replay.body
+    assert warm.output_tokens < warm.original_tokens // 2
+    assert json.dumps(second) == before
+    assert RecoveryStore(tmp_path).get(warm.recovery_handles[0]).payload.decode() == raw
+
+
+def test_source_recovery_and_failed_results_survive_both_provider_passes(tmp_path):
+    """Named file reads and error results remain directly readable on repeated turns."""
+    raw = "\n".join(f"row {i} " + "x" * 75 for i in range(300))
+    use = {"type": "tool_use", "name": "Read", "id": "r"}
+    body = {"messages": [
+        {"role": "assistant", "content": [use]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "r", "content": raw},
+            {"type": "tool_result", "tool_use_id": "f", "is_error": True, "content": raw},
+            {"type": "tool_result", "tool_use_id": "s", "content": [
+                {"type": "text", "text": raw}, {"type": "image", "source": "opaque"},
+            ]},
+            {"type": "text", "text": raw},
+        ]},
+    ]}
+    result = transform_provider_request(tmp_path, "anthropic", body)
+    assert result.transformed_segments == 1
+    assert result.deduplicated_segments == 0
+    content = result.body["messages"][1]["content"]
+    assert content[:2] == body["messages"][1]["content"][:2]
+    assert content[2]["content"][0]["text"] != raw
+    assert content[2]["content"][1]["source"] == "opaque"
+    assert content[3]["text"] == raw
+    # ACCO already owns this stored view. A second adapter must not clip it again.
+    replay = transform_provider_request(tmp_path, "anthropic", result.body)
+    assert not replay.changed
+    assert replay.body == result.body
+
+
+def test_explicit_read_tools_are_protected_across_request_shapes(tmp_path):
+    """Each API shape keeps exact edit and recovery evidence, including duplicates."""
+    raw = "\n".join(f"line {i} " + "y" * 55 for i in range(240))
+    chat = {"messages": [
+        {"role": "assistant", "tool_calls": [{"id": "c", "function": {"name": "read_file"}}]},
+        {"role": "tool", "tool_call_id": "c", "content": raw},
+        {"role": "tool", "name": "mcp__acco__recover_context", "content": raw},
+    ]}
+    responses = {"input": [
+        {"type": "function_call", "name": "read_range", "call_id": "r"},
+        {"type": "function_call_output", "call_id": "r", "output": raw},
+        {"type": "function_call_output", "call_id": "f", "status": "failed", "output": raw},
+    ]}
+    gemini = {"contents": [{"parts": [
+        {"functionResponse": {"name": "read_file", "response": {"text": raw}}},
+        {"functionResponse": {"name": "test", "response": {"error": raw}}},
+    ]}]}
+    for provider, body in (("openai", chat), ("openai", responses), ("gemini", gemini)):
+        result = transform_provider_request(tmp_path, provider, body)
+        assert not result.changed
+        assert result.body == body
+        assert not result.recovery_handles
+
+
+def test_repeated_python_objects_keep_one_visible_result(tmp_path):
+    """JSON serialization must break aliases before replacing later occurrences."""
+    output = {"role": "tool", "content": "distinct data " * 400}
+    body = {"messages": [output, output, output]}
+    result = transform_provider_request(tmp_path, "openai", body, compress_tool_results=False)
+    assert result.body["messages"][0] == output
+    assert result.deduplicated_segments == 2
+    assert result.body["messages"][1]["content"] != output["content"]
+    assert result.body["messages"][1] == result.body["messages"][2]
+
+
+def test_shell_recovery_content_stays_exact_at_provider_boundary(tmp_path):
+    """Protect an explicit recovery command even when sent via a shell tool."""
+    raw = "\n".join(f"line {i} " + "y" * 55 for i in range(240))
+    arguments = json.dumps({"cmd": "acco recover tsr_" + "a" * 32})
+    body = {"input": [
+        {"type": "function_call", "name": "exec_command", "call_id": "r", "arguments": arguments},
+        {"type": "function_call_output", "call_id": "r", "output": raw},
+    ]}
+    result = transform_provider_request(tmp_path, "openai", body)
+    assert not result.changed and result.body == body
