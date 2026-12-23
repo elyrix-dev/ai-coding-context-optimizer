@@ -23,6 +23,7 @@ read_max_lines = 220
 reread = false
 delta = false
 min_lines = 40
+dense_json = true
 keep_tail = 15
 allow = []
 
@@ -99,6 +100,7 @@ max_range_lines = 80
 | `hooks.reread` | `false` | Block unchanged repeated full reads in a session. |
 | `hooks.delta` | `false` | Enable graph-aware diagnostic Delta where supported. |
 | `hooks.min_lines` | `40` | Minimum Bash output size before normal compression is considered. |
+| `hooks.dense_json` | `true` | Pack identical ordered fields in successful JSON outputs of at least 4,096 characters below the line threshold. Keep every record. |
 | `hooks.max_lines` | unset | Explicit retained-line cap; otherwise ACCO derives one. |
 | `hooks.keep_tail` | `15` | Tail lines retained by output compaction. |
 | `hooks.allow` | `[]` | Filename, absolute-path, or repository-relative guard globs. |
@@ -248,6 +250,7 @@ request prefix. Raw provider request text is not copied into this state.
 | TOML key | Default | Meaning |
 |---|---:|---|
 | `provider.prefix_tracking` | `true` | Keep content-free stable-prefix reuse counters when provider request transformation is active. |
+| `provider.history_dedup` | `true` | Replace later exact copies of eligible tool results with recoverable references. |
 
 The network-facing proxy itself is intentionally not auto-started from project
 configuration. Start it explicitly with `acco provider-proxy
@@ -325,6 +328,8 @@ Environment variables take precedence over TOML:
 | `ACCO_ALLOW` | `hooks.allow` (colon-separated) |
 | `ACCO_DELTA` | `hooks.delta` |
 | `ACCO_MIN_LINES` | `hooks.min_lines` |
+| `ACCO_DENSE_JSON` | `hooks.dense_json` |
+| `ACCO_PROVIDER_HISTORY_DEDUP` | `provider.history_dedup` |
 | `ACCO_MAX_LINES` | `hooks.max_lines` |
 | `ACCO_KEEP_TAIL` | `hooks.keep_tail` |
 | `ACCO_OUTPUT_POLICY` | `output.enabled` |
