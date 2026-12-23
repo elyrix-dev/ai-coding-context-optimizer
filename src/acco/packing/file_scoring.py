@@ -206,6 +206,7 @@ class _FileRankingScope:
     query: str
     structural_authority: Callable = _structural_file_authority
     trace_scores: bool = False
+    transposed_members: frozenset[tuple[str, str]] = frozenset()
 
 
 def _resolve_changed_files(
@@ -313,6 +314,11 @@ def _apply_file_boosts(
         query_terms=scope.authority_terms, explicit_pairs=scope.authority_pairs,
         callable_file_counts=scope.callable_file_counts,
     )
+    if scope.transposed_members and any(
+        (d.parent, d.name) in scope.transposed_members
+        for d in scope.index.records[rel].definitions or []
+    ):
+        authority = max(authority, _MIN_UNDISCOUNTED_STRUCTURAL_AUTHORITY)
     if authority:
         before = score
         score += authority

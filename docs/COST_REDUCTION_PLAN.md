@@ -65,16 +65,16 @@ python scripts/replay_context_savings.py --encoding o200k_base --check
 
 ## Retrieval and call replay
 
-Compared with [the previous merge](https://github.com/elyrix-dev/ai-coding-context-optimizer/commit/bd6a217b882233d89e4ac04fea59408bd4e9316e), the updated packer finds more of the requested symbols in the right files at both tested budgets. It spends roughly the same number of estimated tokens. These results cover 77 tasks in 16 pinned repositories from external suites [1](../benchmarks/holdout-external.json), [2](../benchmarks/holdout-external-2.json) and [3](../benchmarks/holdout-external-3.json). All three suites informed development or regression diagnosis.
+Compared with [the previous merge](https://github.com/elyrix-dev/ai-coding-context-optimizer/commit/bd6a217b882233d89e4ac04fea59408bd4e9316e), the updated packer finds more of the requested symbols in the right files at both tested budgets. It spends roughly the same number of estimated tokens. These results cover 117 tasks in 24 pinned repositories from external suites [1](../benchmarks/holdout-external.json), [2](../benchmarks/holdout-external-2.json), [3](../benchmarks/holdout-external-3.json) and [4](../benchmarks/holdout-external-4.json). All four suites informed development or regression diagnosis.
 
 | Limit per task | Tasks with every expected symbol in its file | Mean symbol recall in expected files | Mean file recall | Total estimated pack tokens |
 | --- | ---: | ---: | ---: | ---: |
-| 6,000 | 50 → 57 | 73.38% → 79.22% | 96.10% → 96.10% | 460,675 → 460,641 |
-| 3,000 | 49 → 56 | 71.43% → 78.57% | 94.81% → 94.81% | 230,384 → 230,419 |
+| 6,000 | 80 → 88 | 74.36% → 79.06% | 97.44% → 97.44% | 700,439 → 700,276 |
+| 3,000 | 76 → 87 | 70.51% → 78.63% | 96.58% → 96.58% | 350,094 → 350,143 |
 
-For a common callable name, a match on the full module name can identify the implementation when it adds independent evidence. A test double alone cannot trigger that rule.
+For a common callable name, a match on the full module name can identify the implementation when it adds independent evidence. A test double alone cannot trigger that rule. A single adjacent letter swap in a method name can contribute evidence when the query explicitly names the containing type and there is a unique correction.
 
-At 6,000 tokens both Zod misses were ranking issues within the right files. Short documentation comments and compound operation names help distinguish similar declarations. Including a thin wrapper's uniquely identified helper recovered two Lodash targets. Fitting compact declaration windows to the cost of the clipped result recovered targets in Flask, Tornado and Socket.IO. No task lost file or scoped symbol recall at either budget. A visible declaration alone cannot establish that the agent has enough evidence to solve the task.
+At 6,000 tokens both Zod misses were ranking issues within the right files. Short documentation comments and compound operation names help distinguish similar declarations. Including a thin wrapper's uniquely identified helper recovered a Lodash target. Fitting compact declaration windows to the cost of the clipped result recovered targets in Flask, Tornado, Socket.IO and Jinja. The method spelling check recovered an Axum target. No task lost file or scoped symbol recall at either budget. A visible declaration alone cannot establish that the agent has enough evidence to solve the task.
 
 The [offline call replay](../scripts/replay_retrieval_calls.py) replaces model and counting services with deterministic substitutes. The following workloads measure different operations and should be kept separate.
 
@@ -94,7 +94,7 @@ To repeat the call comparison, use an editable installation of the candidate. Fo
 git worktree add --detach ../acco-before bd6a217b882233d89e4ac04fea59408bd4e9316e
 for source in ../acco-before/src src; do
   PYTHONPATH="$source" python scripts/replay_retrieval_calls.py
-  for suite in benchmarks/holdout-external{,-2,-3}.json; do
+  for suite in benchmarks/holdout-external{,-2,-3,-4}.json; do
     for limit in 3000 6000; do
       PYTHONPATH="$source" acco evaluate "$suite" --require-holdout --max-tokens "$limit"
     done

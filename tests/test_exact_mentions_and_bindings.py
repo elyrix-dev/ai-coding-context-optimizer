@@ -221,3 +221,31 @@ def test_navigation_does_not_push_an_earlier_match_in_front_of_a_later_target():
     assert symbol_windows._prioritized_ranges(
         [(30, 34), (60, 65)], [(10, 32), (33, 63)], 70,
     ) == [(30, 34), (60, 65), (10, 29), (35, 59)]
+
+
+def test_multiline_docs_supply_new_evidence_beyond_the_parent_name(tmp_path):
+    from acco.packing.symbol_scoring import _corroborating_bonus
+
+    text = """
+struct Invoice;
+
+impl Invoice {
+    /// Returns the balance of an invoice.
+    fn show_balance(&self) {}
+
+    /// Verify a balance before processing.
+    /// Additional details below.
+    /// ```
+    /// close_account();
+    /// ```
+    fn check_balance(&self) {}
+}
+"""
+    item, index = _ranked(tmp_path, "billing.rs", text)
+    record = index.records["billing.rs"]
+    by_name = {d.name: d for d in record.definitions}
+    scope = _build_symbol_scope(item, record, set(), None, "verify invoice balance")
+    assert _corroborating_bonus(scope, by_name["show_balance"]) == 0
+    assert _corroborating_bonus(scope, by_name["check_balance"]) > 0
+    example = _build_symbol_scope(item, record, set(), None, "close account balance")
+    assert _corroborating_bonus(example, by_name["check_balance"]) == 0

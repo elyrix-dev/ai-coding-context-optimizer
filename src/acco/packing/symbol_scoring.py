@@ -20,6 +20,7 @@ from .query_analysis import (
     _query_parameter_count,
     _signature_has_implementation,
     _signature_parameter_count,
+    _transposed_members,
 )
 
 
@@ -54,6 +55,7 @@ class _SymbolScope:
     desired_parameter_count: int | None
     declaration_preference: str | None
     exact_mentions: frozenset = frozenset()
+    transposed_members: frozenset[tuple[str, str]] = frozenset()
     body_hits: dict[tuple[str, int], set[str]] = field(default_factory=dict)
 
     def key(self, symbol) -> tuple[str, int]:
@@ -208,6 +210,7 @@ def _build_symbol_scope(
         desired_parameter_count=_query_parameter_count(query_text),
         declaration_preference=_query_declaration_preference(query_text),
         exact_mentions=_query_code_mentions(query_text),
+        transposed_members=_transposed_members(query_text, definitions),
     )
     if not (target_symbol or "").lower() and definitions:
         scope.term_weight = _corpus_term_weights(scope)
@@ -223,16 +226,28 @@ def _attached_doc(lines: list[str], start: int) -> str:
     """Read only a short documentation comment touching the declaration."""
     if start < 2 or start > len(lines):
         return ""
-    previous = lines[start - 2].strip()
+    adjacent = lines[max(0, start - 17):start - 1]
+    previous = adjacent[-1].strip()
     if previous.startswith("///"):
-        return previous[:600]
-    if previous.endswith("*/"):
-        block = "\n".join(lines[max(0, start - 7):start - 1]).rstrip()[-600:]
+        comments = []
+        for line in reversed(adjacent):
+            stripped = line.strip()
+            if not stripped.startswith("///"):
+                break
+            comments.append(stripped[3:].strip())
+        block = "\n".join(reversed(comments))
+    elif previous.endswith("*/"):
+        block = "\n".join(adjacent).rstrip()
         opening = block.rfind("/**")
-        if opening >= 0 and "*/" not in block[opening:-2]:
-            if not block[block.rfind("\n", 0, opening) + 1:opening].strip():
-                return block[opening:]
-    return ""
+        if opening < 0 or "*/" in block[opening:-2]:
+            return ""
+        if block[block.rfind("\n", 0, opening) + 1:opening].strip():
+            return ""
+        block = block[opening:]
+    else:
+        return ""
+    # Examples can mention unrelated APIs. Use only the leading description.
+    return block[:600].split("```", 1)[0]
 
 
 def _corroborating_bonus(scope: _SymbolScope, symbol) -> float:
@@ -245,7 +260,7 @@ def _corroborating_bonus(scope: _SymbolScope, symbol) -> float:
     query = scope.positive_query_terms
     if not (leaf & query) - _ACTION_TERMS:
         return 0.0
-    extra = query - leaf - _ACTION_TERMS
+    extra = query - scope.identifier_terms_by_symbol[scope.key(symbol)] - _ACTION_TERMS
     if not extra:
         return 0.0
     if any(len(t) >= 7 and t.endswith(("ify", "ize", "ise")) and t[:-3] in extra
@@ -346,7 +361,11 @@ def _explicit_member_bonus(scope: _SymbolScope, symbol) -> float:
         parent_leaf
         and (parent_leaf, symbol.name.lower()) in scope.explicit_member_hints
     )
-    return 120.0 if explicit else 0.0
+    if explicit:
+        return 120.0
+    if (symbol.parent, symbol.name) in scope.transposed_members:
+        return 60.0
+    return 0.0
 
 
 def _family_signature_bonus(
