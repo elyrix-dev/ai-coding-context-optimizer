@@ -1,5 +1,9 @@
 # Validation for 1.24.0
 
+The [unreleased replay results and cost reduction plan](docs/COST_REDUCTION_PLAN.md)
+compare tool payloads with the starting revision. The historical paired task
+results below remain unchanged.
+
 ## Fresh frozen SWE-bench result (ACCO 1.24.0): headline withheld
 
 Suite `benchmarks/e2e-swebench-24-1.24-fresh.frozen.json` (24 unseen SWE-bench

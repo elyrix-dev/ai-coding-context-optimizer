@@ -4,6 +4,9 @@
 
 The project is deliberately conservative: **smaller context is useful only when the task still succeeds**. ACCO does not claim a universal percentage reduction in task cost. It measures input size, preserves diagnostics, and keeps omitted command output recoverable.
 
+See the [cost reduction plan](docs/COST_REDUCTION_PLAN.md) for the unreleased
+changes, side-by-side replay results and the checks for preserving solved tasks.
+
 ## What's new in 1.24.0
 
 ACCO 1.24 deepens the runtime around the retrieval-first core without replacing it:
@@ -1314,6 +1317,9 @@ acco experiment benchmarks/e2e-suite.json --out benchmark-runs.json --dry-run
 # execute, then require the broad-evidence protocol in analysis
 acco experiment benchmarks/e2e-suite.json --out benchmark-runs.json
 acco benchmark benchmark-runs.json --rates rates.json --require-publishable
+
+# Fail on any lost baseline solve or insufficient evidence of savings.
+acco benchmark benchmark-runs.json --rates rates.json --require-savings
 ```
 
 The publication gate requires at least **20 distinct tasks** and **3 paired
@@ -1497,6 +1503,7 @@ read_max_lines = 220
 reread = false
 delta = false
 min_lines = 40
+dense_json = true
 keep_tail = 15
 allow = []
 ```
@@ -1511,7 +1518,8 @@ simple.
 | `ACCO_READ_MAX_LINES` | `220` | maximum guarded source-read window |
 | `ACCO_REREAD` | `0` | optional duplicate full-read denial |
 | `ACCO_ALLOW` | empty | colon-separated source allowlist globs |
-| `ACCO_MIN_LINES` | `40` | minimum Bash stdout lines considered for filtering |
+| `ACCO_MIN_LINES` | `40` | minimum Bash stdout lines for normal filtering |
+| `ACCO_DENSE_JSON` | `1` | pack repeated JSON fields below the line threshold while retaining every record |
 | `ACCO_MAX_LINES` | adaptive | filtered output line target |
 | `ACCO_KEEP_TAIL` | `15` | tail retained by generic filtering |
 | `ACCO_DELTA` | `0` | opt-in graph-aware pytest/Ruff diagnostic Delta |
