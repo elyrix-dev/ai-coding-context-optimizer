@@ -1,11 +1,34 @@
-# ACCO — AI Coding Context Optimizer 1.24.0
+# ACCO — AI Coding Context Optimizer 1.25.0
 
 **ACCO (AI Coding Context Optimizer)** is a local context-optimization layer for AI coding agents. It reduces unnecessary source, tool-output, and always-on context while preserving exact code where the model needs it.
 
 The project is deliberately conservative: **smaller context is useful only when the task still succeeds**. ACCO does not claim a universal percentage reduction in task cost. It measures input size, preserves diagnostics, and keeps omitted command output recoverable.
 
-See the [cost reduction plan](docs/COST_REDUCTION_PLAN.md) for the unreleased
-changes, side-by-side replay results and the checks for preserving solved tasks.
+See the [cost reduction plan](docs/COST_REDUCTION_PLAN.md) for the changes,
+side-by-side replay results and the checks for preserving solved tasks.
+
+## What's new in 1.25.0
+
+- **Smarter retrieval.** Rank declarations with corroborating documentation and
+  module/type evidence, follow uniquely identifiable thin-wrapper helpers, and
+  preserve exact declarations when source windows are clipped.
+- **Fewer unnecessary calls.** Batch semantic query vectors, reuse unchanged
+  embeddings and exact token counts, resolve focused reads locally, and reuse
+  validated line ranges. The opt-in provider proxy can share overlapping,
+  identically keyed text retries without combining streaming or tool requests.
+- **Safer, more compact output.** Pack dense JSON records without losing rows,
+  deduplicate recoverable successful tool results, and protect direct reads,
+  recovery operations, ordered diff edits and late or nested diagnostics.
+- **Stricter evidence gates.** `acco benchmark --require-savings` checks
+  paired solves and supported reductions in tokens, total cost and cost per
+  success. Runtime activation collection supports reproducible experiments.
+
+In the 117-task development replay, tasks with every expected symbol in its
+file increased from 80 to 88 at a 6,000-token budget and from 76 to 87 at
+3,000 tokens, with roughly unchanged estimated pack size. A separate local
+replay observed 6 → 2 Smart Read selector calls and 4 → 2 cold encoder batches.
+These are scoped regression/development measurements, not a new held-out
+end-to-end quality or billed-savings result. See the [replay details and limitations](docs/COST_REDUCTION_PLAN.md).
 
 ## What's new in 1.24.0
 
