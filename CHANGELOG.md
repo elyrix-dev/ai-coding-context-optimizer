@@ -1,4 +1,4 @@
-# Unreleased
+# 1.25.0 - 2026-12-28
 
 - Rank declarations using nearby documentation and compound operation names.
   Include a thin wrapper's uniquely identified helper when space allows.
@@ -22,6 +22,13 @@
   declared repeat counts and add a [local replay](docs/COST_REDUCTION_PLAN.md).
 - Reverify standard Claude rates, match exact model names and isolate host
   setup tests from developer configuration.
+
+- Pass grep/rg context searches through the filter without capping their requested context.
+- Collect run-scoped runtime activation evidence and preserve experiment artifacts and provenance.
+- Keep standalone Apple Silicon builds on supported macOS runners.
+
+The local replay results are scoped to their fixtures and development suites;
+this release does not establish a new end-to-end cost-per-success or quality-parity claim.
 
 # 1.24.0 - 2026-09-30
 

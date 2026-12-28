@@ -1,6 +1,6 @@
-# Validation for 1.24.0
+# Validation for 1.25.0
 
-The [unreleased replay results and cost reduction plan](docs/COST_REDUCTION_PLAN.md)
+The [1.25.0 replay results and cost reduction plan](docs/COST_REDUCTION_PLAN.md)
 compare tool payloads with the starting revision. The historical paired task
 results below remain unchanged.
 
